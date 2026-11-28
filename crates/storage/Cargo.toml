@@ -1,0 +1,12 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+anyhow.workspace = true
+chrono.workspace = true
+rusqlite = { version = "0.43.0", features = ["bundled", "modern_sqlite"] }
+serde_json.workspace = true
+uuid.workspace = true

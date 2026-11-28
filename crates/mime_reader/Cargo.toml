@@ -1,0 +1,12 @@
+[package]
+name = "mime_reader"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+security = { path = "../security" }
+anyhow.workspace = true
+mail-parser = "1.0.2"
+url.workspace = true
+uuid.workspace = true

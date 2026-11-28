@@ -1,0 +1,10 @@
+/target
+.workbuddy/
+.env
+.env.*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.log
+/dist
+/data

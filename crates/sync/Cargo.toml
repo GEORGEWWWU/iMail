@@ -1,0 +1,23 @@
+[package]
+name = "sync"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+mime_reader = { path = "../mime_reader" }
+providers = { path = "../providers" }
+security = { path = "../security" }
+storage = { path = "../storage" }
+
+anyhow.workspace = true
+async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+chrono.workspace = true
+futures-util = "0.3"
+rand.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tracing.workspace = true
+uuid.workspace = true
+webpki-roots = "0.26"

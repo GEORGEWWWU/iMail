@@ -1,0 +1,12 @@
+[package]
+name = "providers"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+domain = { path = "../domain" }
+anyhow.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+url.workspace = true

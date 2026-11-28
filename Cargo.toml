@@ -1,0 +1,68 @@
+[workspace]
+members = [
+    ".",
+    "crates/domain",
+    "crates/storage",
+    "crates/security",
+    "crates/mime_reader",
+    "crates/providers",
+    "crates/sync",
+    "crates/platform_windows",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.dependencies]
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tokio = { version = "1.44", features = ["rt-multi-thread", "sync", "time", "net", "macros"] }
+base64 = "0.22"
+url = "2.5"
+rand = "0.9"
+sha2 = "0.10"
+
+[package]
+name = "imail"
+version.workspace = true
+edition.workspace = true
+description = "iMail — Lightweight single-file native Rust desktop email hub"
+
+[[bin]]
+name = "iMail"
+path = "src/main.rs"
+
+[dependencies]
+domain = { path = "crates/domain" }
+storage = { path = "crates/storage" }
+security = { path = "crates/security" }
+mime_reader = { path = "crates/mime_reader" }
+providers = { path = "crates/providers" }
+sync_engine = { path = "crates/sync", package = "sync" }
+platform_windows = { path = "crates/platform_windows" }
+
+gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets"] }
+raw-window-handle = "0.6"
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
