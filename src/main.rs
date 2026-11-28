@@ -40,6 +40,7 @@ struct LaunchArgs {
     height: f32,
     theme: Option<ThemeMode>,
     view: Option<String>,
+    open_msg_id: Option<String>,
     allow_multi: bool,
 }
 
@@ -49,6 +50,7 @@ fn parse_args() -> LaunchArgs {
         height: 820.0,
         theme: None,
         view: None,
+        open_msg_id: None,
         allow_multi: false,
     };
     let mut it = std::env::args().skip(1);
@@ -77,8 +79,16 @@ fn parse_args() -> LaunchArgs {
             "--view" => {
                 args.view = it.next();
             }
+            "--open-url" => {
+                if let Some(raw_url) = it.next() {
+                    args.open_msg_id = platform_windows::parse_open_msg_id_from_url(&raw_url);
+                }
+            }
             "--allow-multi" => {
                 args.allow_multi = true;
+            }
+            other if other.starts_with("imail://") => {
+                args.open_msg_id = platform_windows::parse_open_msg_id_from_url(other);
             }
             _ => {}
         }
@@ -106,15 +116,27 @@ fn main() {
         .with_env_filter("imail=info,sync=info,warn")
         .try_init();
 
+    // If invoked via Windows Notification Center click (`imail://open?msg=...`),
+    // write pending message ID BEFORE single-instance wakeup so the running window opens it directly!
+    if let Some(ref msg_id) = launch.open_msg_id {
+        platform_windows::write_pending_open_msg(&data_dir, msg_id);
+    }
+
     #[cfg(windows)]
     let _single_instance = match platform_windows::SingleInstanceGuard::acquire(launch.allow_multi) {
         Ok(Some(g)) => Some(g),
         Ok(None) if !launch.allow_multi => {
-            info!("iMail is already running; restored existing window.");
+            info!("iMail is already running; forwarded open request and restored existing window.");
             return;
         }
         _ => None,
     };
+
+    // Consume our own pending IPC file on cold start so we handle it via `initial_open_msg` once
+    let _ = platform_windows::consume_pending_open_msg(&data_dir);
+
+    // Register AUMID (with iMail AppIcon) and `imail://` protocol handler in HKCU (zero admin needed)
+    let _ = platform_windows::register_windows_toast_and_protocol(&data_dir);
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -133,12 +155,6 @@ fn main() {
 
     let creds = Arc::new(CredentialStore::new(&data_dir));
     let sync_manager = Arc::new(SyncManager::new());
-
-    if let Ok(accounts) = db.list_accounts() {
-        for acc in accounts {
-            sync_manager.spawn_account_actor(&rt_handle, acc, db.clone(), creds.clone());
-        }
-    }
 
     #[cfg(windows)]
     let tray = platform_windows::SystemTrayHandle::create().ok().map(Arc::new);
@@ -160,6 +176,7 @@ fn main() {
             let data_dir_clone = data_dir.clone();
             let init_theme = launch.theme;
             let init_view = launch.view.clone();
+            let init_open_msg = launch.open_msg_id.clone();
             let tray_flag = minimize_to_tray.clone();
             let quit_flag = quit_requested.clone();
             let tray_handle = tray.clone();
@@ -182,7 +199,6 @@ fn main() {
                             platform_windows::set_window_title_by_hwnd(h, "iMail");
                         }
 
-                        // Intercept close button: hide to system tray unless user explicitly chose Quit!
                         let tray_flag_close = tray_flag.clone();
                         let quit_flag_close = quit_flag.clone();
                         window.on_window_should_close(cx, move |_window, _cx| {
@@ -207,6 +223,7 @@ fn main() {
                                 data_dir_clone,
                                 init_theme,
                                 init_view,
+                                init_open_msg,
                                 hwnd,
                                 tray_flag,
                                 quit_flag,

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use storage::MailDatabase;
-use sync_engine::SyncManager;
+use sync_engine::{NewMailNotice, SyncEvent, SyncManager};
 
 const PAGE_SIZE: usize = 50;
 const SIDEBAR_WIDTH: f32 = 184.0;
@@ -410,6 +410,7 @@ impl IMailApp {
         data_dir: PathBuf,
         initial_theme: Option<ThemeMode>,
         initial_view: Option<String>,
+        initial_open_msg: Option<String>,
         hwnd: Option<isize>,
         minimize_to_tray_flag: Arc<AtomicBool>,
         quit_flag: Arc<AtomicBool>,
@@ -438,12 +439,21 @@ impl IMailApp {
         })
         .detach();
 
-        // Poll Windows system tray clicks at low frequency (120ms, ~0% CPU)
-        #[cfg(windows)]
-        if let Some(tray_handle) = tray {
-            cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_millis(120)).await;
+        // Subscribe to SyncManager BEFORE spawning actors so startup pull & add-account pull never miss events!
+        let mut sync_rx = sync_manager.subscribe();
+        let data_dir_for_loop = data_dir.clone();
+
+        // Unified low-overhead background UI bridge (120ms, ~0% CPU):
+        // 1. Handles Windows system tray clicks & right-click GPUI menu
+        // 2. Drains SyncEvents -> live UI reload + Windows native Toast notifications
+        // 3. Polls IPC deep-link file -> opens exact email clicked from Windows Notification Center
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+
+                // 1. System Tray events
+                #[cfg(windows)]
+                if let Some(ref tray_handle) = tray {
                     while let Some(action) = tray_handle.poll_action() {
                         match action {
                             platform_windows::TrayAction::ShowWindow => {
@@ -463,9 +473,53 @@ impl IMailApp {
                         }
                     }
                 }
-            })
-            .detach();
-        }
+
+                // 2. SyncEngine live events (auto-refresh UI + dispatch native Windows Toast notifications)
+                let mut need_reload = false;
+                let mut incoming_notices: Vec<NewMailNotice> = Vec::new();
+                while let Ok(ev) = sync_rx.try_recv() {
+                    match ev {
+                        SyncEvent::AccountUpdated(_) => {
+                            need_reload = true;
+                        }
+                        SyncEvent::NewMessages(mut notices) => {
+                            need_reload = true;
+                            incoming_notices.append(&mut notices);
+                        }
+                    }
+                }
+                if need_reload || !incoming_notices.is_empty() {
+                    let _ = this.update(cx, |this, cx| {
+                        this.sync_in_flight = false;
+                        this.reload_all();
+                        if this.settings.notifications_enabled && !incoming_notices.is_empty() {
+                            for notice in incoming_notices.iter().take(3) {
+                                platform_windows::show_mail_toast_notification(
+                                    &notice.msg_id,
+                                    &notice.from_name,
+                                    &notice.subject,
+                                    &notice.snippet,
+                                    notice.avatar_path.as_deref(),
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+
+                // 3. Windows Action Center Toast deep-link open (`imail://open?msg=<id>`)
+                if let Some(msg_id) = platform_windows::consume_pending_open_msg(&data_dir_for_loop) {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(h) = this.hwnd {
+                            platform_windows::show_window_by_hwnd(h);
+                        }
+                        this.open_message_by_id(&msg_id);
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
 
         let s = strings(settings.locale);
         let default_provider = ProviderKind::QqMail;
@@ -571,7 +625,42 @@ impl IMailApp {
         };
 
         app.reload_all();
+
+        // If launched directly from a Windows Notification Center Toast click, open that exact email!
+        if let Some(ref msg_id) = initial_open_msg {
+            app.open_message_by_id(msg_id);
+        }
+
+        // Automatically pull all enabled accounts on every startup!
+        let enabled_accounts: Vec<Account> =
+            app.accounts.iter().filter(|a| a.enabled).cloned().collect();
+        if !enabled_accounts.is_empty() {
+            app.sync_in_flight = true;
+            app.sync_anim_epoch += 1;
+            for acc in enabled_accounts {
+                app.sync_manager.spawn_account_actor(
+                    &app.rt,
+                    acc,
+                    app.db.clone(),
+                    app.creds.clone(),
+                );
+            }
+        }
+
         app
+    }
+
+    /// Deep-links directly to a specific message by ID (used when clicking a Windows Toast notification).
+    fn open_message_by_id(&mut self, msg_id: &str) {
+        self.nav = NavSection::Inbox;
+        self.quick_filter = QuickFilter::All;
+        self.active_search.clear();
+        self.page = 0;
+        self.selected_message_id = Some(msg_id.to_string());
+        let _ = self.db.set_read(msg_id, true);
+        self.reload_messages();
+        self.selected_detail = self.db.get_message_detail(msg_id).ok().flatten();
+        self.reader_scroll.reset_to_top();
     }
 
     fn close_tray_menu_if_open(&mut self, cx: &mut Context<Self>) {
@@ -650,16 +739,34 @@ impl IMailApp {
             let rt = self.rt.clone();
             self.show_toast(true, "正在同步所有已启用邮箱…", cx);
             cx.spawn(async move |this, cx| {
-                let _ = rt
+                let all_notices = rt
                     .spawn(async move {
+                        let mut collected = Vec::new();
                         for acc in enabled_accs {
-                            let _ = sync_engine::sync_account_inbox(&acc, &db, &creds).await;
+                            if let Ok((_, mut notices)) =
+                                sync_engine::sync_account_inbox(&acc, &db, &creds).await
+                            {
+                                collected.append(&mut notices);
+                            }
                         }
+                        collected
                     })
-                    .await;
+                    .await
+                    .unwrap_or_default();
                 let _ = this.update(cx, |this, cx| {
                     this.sync_in_flight = false;
                     this.reload_all();
+                    if this.settings.notifications_enabled {
+                        for notice in all_notices.iter().take(3) {
+                            platform_windows::show_mail_toast_notification(
+                                &notice.msg_id,
+                                &notice.from_name,
+                                &notice.subject,
+                                &notice.snippet,
+                                notice.avatar_path.as_deref(),
+                            );
+                        }
+                    }
                     this.show_toast(true, "同步完成", cx);
                     cx.notify();
                 });
@@ -3852,6 +3959,8 @@ impl IMailApp {
                                             cx.notify();
                                             return;
                                         }
+                                        this.sync_in_flight = true;
+                                        this.sync_anim_epoch += 1;
                                         this.sync_manager.spawn_account_actor(
                                             &this.rt,
                                             account,
@@ -3860,7 +3969,7 @@ impl IMailApp {
                                         );
                                         this.show_add_dialog = false;
                                         this.reload_all();
-                                        this.show_toast(true, format!("已连接 {email} 并启动同步"), cx);
+                                        this.show_toast(true, format!("已连接 {email}，正在自动拉取邮件…"), cx);
                                         cx.notify();
                                     })),
                             ),

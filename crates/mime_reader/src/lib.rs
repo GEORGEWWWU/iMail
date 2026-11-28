@@ -38,6 +38,8 @@ pub struct ParsedMimeMessage {
     pub body_text: String,
     pub body_html: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// Optional sender avatar image bytes extracted from inline RFC `Face` header or small inline image.
+    pub sender_avatar_bytes: Option<(String, Vec<u8>)>,
 }
 
 /// Parses raw RFC 5322 MIME bytes with strict size protection.
@@ -110,6 +112,7 @@ pub fn parse_raw_mime(raw: &[u8], internal_msg_id: &str) -> Result<ParsedMimeMes
         .collect();
 
     let mut attachments = Vec::new();
+    let mut sender_avatar_bytes: Option<(String, Vec<u8>)> = None;
     for part in parsed.attachments().take(64) {
         let filename = security::sanitize_filename(part.attachment_name().unwrap_or("attachment.bin"));
         let mime_type = part
@@ -122,12 +125,22 @@ pub fn parse_raw_mime(raw: &[u8], internal_msg_id: &str) -> Result<ParsedMimeMes
                 }
             })
             .unwrap_or_else(|| "application/octet-stream".into());
+        let raw_bytes = part.raw_body();
+        // Capture a small inline avatar/logo image (<= 150 KB) if present for Toast sender avatar
+        if sender_avatar_bytes.is_none()
+            && raw_bytes.len() > 128
+            && raw_bytes.len() <= 150_000
+            && (mime_type == "image/png" || mime_type == "image/jpeg")
+        {
+            let ext = if mime_type == "image/png" { "png" } else { "jpg" };
+            sender_avatar_bytes = Some((ext.to_string(), raw_bytes.to_vec()));
+        }
         attachments.push(Attachment {
             id: uuid::Uuid::new_v4().to_string(),
             message_id: internal_msg_id.to_string(),
             filename,
             mime_type,
-            size_bytes: part.raw_body().len() as u64,
+            size_bytes: raw_bytes.len() as u64,
             downloaded_path: None,
         });
     }
@@ -143,6 +156,7 @@ pub fn parse_raw_mime(raw: &[u8], internal_msg_id: &str) -> Result<ParsedMimeMes
         body_text,
         body_html,
         attachments,
+        sender_avatar_bytes,
     })
 }
 

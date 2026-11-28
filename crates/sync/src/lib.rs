@@ -102,12 +102,59 @@ pub async fn test_imap_connection(
     Ok(summary)
 }
 
+#[derive(Debug, Clone)]
+pub struct NewMailNotice {
+    pub msg_id: String,
+    pub account_email: String,
+    pub from_name: String,
+    pub from_addr: String,
+    pub subject: String,
+    pub snippet: String,
+    pub avatar_path: Option<std::path::PathBuf>,
+}
+
+fn cache_sender_avatar(
+    db: &MailDatabase,
+    from_addr: &str,
+    avatar_bytes: Option<(String, Vec<u8>)>,
+) -> Option<std::path::PathBuf> {
+    let data_dir = db.db_path().parent()?;
+    let avatar_dir = data_dir.join("avatars");
+    let safe_key: String = from_addr
+        .trim()
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    if safe_key.is_empty() {
+        return None;
+    }
+
+    if let Some((ext, bytes)) = avatar_bytes {
+        let _ = std::fs::create_dir_all(&avatar_dir);
+        let path = avatar_dir.join(format!("{safe_key}.{ext}"));
+        if std::fs::write(&path, bytes).is_ok() {
+            return Some(path);
+        }
+    }
+
+    // Reuse previously cached avatar if present
+    for ext in ["png", "jpg"] {
+        let candidate = avatar_dir.join(format!("{safe_key}.{ext}"));
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Performs incremental UID sync for an account's INBOX and stores headers/bodies into SQLite.
+/// Returns newly arrived unread notices (only on incremental syncs after initial pull so first login never spams).
 pub async fn sync_account_inbox(
     account: &Account,
     db: &MailDatabase,
     creds: &CredentialStore,
-) -> Result<usize> {
+) -> Result<(usize, Vec<NewMailNotice>)> {
     let Some(secret) = creds.load(&account.credential_ref)? else {
         db.update_account_sync_state(&account.id, &SyncState::AuthExpired)?;
         bail!("Missing encrypted credential for account {}", account.id);
@@ -131,6 +178,7 @@ pub async fn sync_account_inbox(
 
     let mbox_info = session.select("INBOX").await.context("SELECT INBOX failed")?;
     let mut mb = db.get_or_create_inbox(&account.id)?;
+    let had_prior_sync = mb.last_uid > 0;
     let remote_uid_validity = mbox_info.uid_validity.unwrap_or(1);
 
     if mb.uid_validity != remote_uid_validity && mb.last_uid > 0 {
@@ -152,6 +200,7 @@ pub async fn sync_account_inbox(
     };
 
     let mut synced = 0usize;
+    let mut new_notices = Vec::new();
     let mut max_uid = mb.last_uid;
 
     if mbox_info.exists > 0 {
@@ -186,9 +235,11 @@ pub async fn sync_account_inbox(
                 }
             }
 
+            let avatar_path = cache_sender_avatar(db, &parsed.from_addr, parsed.sender_avatar_bytes);
+
             let detail = MessageDetail {
                 summary: MessageSummary {
-                    id: internal_id,
+                    id: internal_id.clone(),
                     account_id: account.id.clone(),
                     account_provider: account.provider,
                     account_email: account.email.clone(),
@@ -196,11 +247,11 @@ pub async fn sync_account_inbox(
                     uid_validity: remote_uid_validity,
                     uid,
                     message_id_header: parsed.message_id,
-                    from_name: parsed.from_name,
-                    from_addr: parsed.from_addr,
+                    from_name: parsed.from_name.clone(),
+                    from_addr: parsed.from_addr.clone(),
                     to_addr: parsed.to_addr,
-                    subject: parsed.subject,
-                    snippet: parsed.snippet,
+                    subject: parsed.subject.clone(),
+                    snippet: parsed.snippet.clone(),
                     date_ts: if parsed.date_ts > 0 {
                         parsed.date_ts
                     } else {
@@ -217,7 +268,18 @@ pub async fn sync_account_inbox(
                 attachments: parsed.attachments,
             };
 
-            db.upsert_message(&detail)?;
+            let was_newly_inserted = db.upsert_message(&detail)?;
+            if was_newly_inserted && !is_read && had_prior_sync && account.notifications_enabled {
+                new_notices.push(NewMailNotice {
+                    msg_id: internal_id,
+                    account_email: account.email.clone(),
+                    from_name: parsed.from_name,
+                    from_addr: parsed.from_addr,
+                    subject: parsed.subject,
+                    snippet: parsed.snippet,
+                    avatar_path,
+                });
+            }
             if uid > max_uid {
                 max_uid = uid;
             }
@@ -229,13 +291,13 @@ pub async fn sync_account_inbox(
     db.upsert_mailbox(&mb)?;
     db.update_account_sync_state(&account.id, &SyncState::ConnectedIdle)?;
     let _ = session.logout().await;
-    Ok(synced)
+    Ok((synced, new_notices))
 }
 
 #[derive(Debug, Clone)]
 pub enum SyncEvent {
     AccountUpdated(String),
-    NewMessages { account_email: String, count: usize },
+    NewMessages(Vec<NewMailNotice>),
 }
 
 /// Manages isolated per-account background sync actors with graceful shutdown.
@@ -274,14 +336,11 @@ impl SyncManager {
             let mut backoff_secs = 5u64;
             loop {
                 match sync_account_inbox(&account, &db, &creds).await {
-                    Ok(count) => {
+                    Ok((_count, notices)) => {
                         backoff_secs = 5;
                         let _ = event_tx.send(SyncEvent::AccountUpdated(account.id.clone()));
-                        if count > 0 {
-                            let _ = event_tx.send(SyncEvent::NewMessages {
-                                account_email: account.email.clone(),
-                                count,
-                            });
+                        if !notices.is_empty() {
+                            let _ = event_tx.send(SyncEvent::NewMessages(notices));
                         }
                         let wait = Duration::from_secs(account.server.poll_interval_secs.max(60));
                         tokio::select! {

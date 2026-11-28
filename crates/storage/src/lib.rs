@@ -370,9 +370,22 @@ impl MailDatabase {
         Ok(())
     }
 
-    pub fn upsert_message(&self, detail: &MessageDetail) -> Result<()> {
+    /// Inserts a newly fetched message, or updates body/snippet if already present.
+    /// IMPORTANT: Never overwrites local `is_read`, `is_starred`, or `is_archived` on conflict,
+    /// so local user read/unread actions are preserved across all future syncs!
+    /// Returns `true` if this message was newly inserted (did not exist locally before).
+    pub fn upsert_message(&self, detail: &MessageDetail) -> Result<bool> {
         let conn = self.conn.lock().unwrap();
         let s = &detail.summary;
+        let existed: bool = conn
+            .query_row(
+                "SELECT 1 FROM messages WHERE account_id = ?1 AND mailbox_id = ?2 AND uid_validity = ?3 AND uid = ?4",
+                params![s.account_id, s.mailbox_id, s.uid_validity, s.uid],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+
         conn.execute(
             "INSERT INTO messages (
                 id, account_id, mailbox_id, uid_validity, uid, message_id_header,
@@ -380,8 +393,6 @@ impl MailDatabase {
                 is_read, is_starred, is_archived, has_attachments, body_text, body_html
             ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
             ON CONFLICT(account_id, mailbox_id, uid_validity, uid) DO UPDATE SET
-                is_read = excluded.is_read,
-                is_starred = excluded.is_starred,
                 snippet = CASE WHEN length(excluded.snippet) > 0 THEN excluded.snippet ELSE messages.snippet END,
                 body_text = COALESCE(excluded.body_text, messages.body_text),
                 body_html = COALESCE(excluded.body_html, messages.body_html)",
@@ -421,7 +432,7 @@ impl MailDatabase {
                 ],
             )?;
         }
-        Ok(())
+        Ok(!existed)
     }
 
     pub fn query_messages(&self, q: &MailQuery) -> Result<(Vec<MessageSummary>, usize)> {
@@ -746,7 +757,8 @@ mod tests {
                 downloaded_path: None,
             }],
         };
-        db.upsert_message(&detail).unwrap();
+        let inserted = db.upsert_message(&detail).unwrap();
+        assert!(inserted);
 
         let (all, total) = db
             .query_messages(&MailQuery {
@@ -767,10 +779,21 @@ mod tests {
         assert_eq!(found_total, 1);
         assert_eq!(found[0].id, "t-msg-1");
 
+        // Mark read locally, then re-upsert with server is_read=false -> must stay read!
         db.set_read("t-msg-1", true).unwrap();
+        let inserted_again = db.upsert_message(&detail).unwrap();
+        assert!(!inserted_again);
         let loaded = db.get_message_detail("t-msg-1").unwrap().unwrap();
-        assert!(loaded.summary.is_read);
+        assert!(loaded.summary.is_read, "local read state must not be reset on resync");
         assert_eq!(loaded.attachments.len(), 1);
+
+        // Mark unread locally, then re-upsert with server is_read=true -> must stay unread!
+        db.set_read("t-msg-1", false).unwrap();
+        let mut server_seen = detail.clone();
+        server_seen.summary.is_read = true;
+        db.upsert_message(&server_seen).unwrap();
+        let loaded2 = db.get_message_detail("t-msg-1").unwrap().unwrap();
+        assert!(!loaded2.summary.is_read, "local unread state must not be reset on resync");
 
         // Verify clear_mail_cache keeps accounts intact!
         db.clear_mail_cache().unwrap();

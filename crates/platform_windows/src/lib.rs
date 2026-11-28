@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../../../assets/imail-tray-32.rgba");
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/imail-icon-256.png");
+pub const IMAIL_AUMID: &str = "iMail.Desktop";
 
 /// Resolves the persistent non-C: data directory (`<NonCDrive>:\iMailData`).
 /// Kept OUTSIDE the executable's directory so upgrading, downgrading, moving,
@@ -252,23 +254,183 @@ pub fn open_external_url(raw_url: &str) -> Result<()> {
     }
 }
 
-/// Sends a lightweight Windows notification (non-blocking, no admin required).
-pub fn show_windows_notification(title: &str, body: &str) {
+/// Registers the Windows AppUserModelId (`iMail.Desktop` with our custom iMail AppIcon)
+/// and the `imail://` URL protocol handler under HKCU (zero admin rights required!).
+/// Clicking any Windows Notification Center toast opens `imail://open?msg=<id>` right inside iMail.
+pub fn register_windows_toast_and_protocol(data_dir: &Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, REG_OPTION_NON_VOLATILE, REG_SZ, KEY_WRITE, RegCloseKey,
+            RegCreateKeyExW, RegSetValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        let icon_dir = data_dir.join("icons");
+        std::fs::create_dir_all(&icon_dir)?;
+        let app_icon_path = icon_dir.join("imail-app.png");
+        if !app_icon_path.exists() {
+            let _ = std::fs::write(&app_icon_path, APP_ICON_PNG);
+        }
+
+        let exe = std::env::current_exe()?;
+        let exe_str = exe.to_string_lossy().to_string();
+
+        let write_reg_sz = |subkey: &str, name: Option<&str>, value: &str| {
+            let sk: Vec<u16> = subkey.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut hkey = HKEY::default();
+            unsafe {
+                if RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(sk.as_ptr()),
+                    0,
+                    None,
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_WRITE,
+                    None,
+                    &mut hkey,
+                    None,
+                )
+                .is_ok()
+                {
+                    let vn_wide: Option<Vec<u16>> = name
+                        .map(|n| n.encode_utf16().chain(std::iter::once(0)).collect());
+                    let vn_ptr = vn_wide
+                        .as_ref()
+                        .map(|v| PCWSTR(v.as_ptr()))
+                        .unwrap_or(PCWSTR::null());
+                    let val_wide: Vec<u16> =
+                        value.encode_utf16().chain(std::iter::once(0)).collect();
+                    let bytes = std::slice::from_raw_parts(
+                        val_wide.as_ptr() as *const u8,
+                        val_wide.len() * 2,
+                    );
+                    let _ = RegSetValueExW(hkey, vn_ptr, 0, REG_SZ, Some(bytes));
+                    let _ = RegCloseKey(hkey);
+                }
+            }
+        };
+
+        // 1. Register AUMID so Windows Action Center displays "iMail" + iMail AppIcon in toast header
+        let aumid_key = format!("Software\\Classes\\AppUserModelId\\{IMAIL_AUMID}");
+        write_reg_sz(&aumid_key, Some("DisplayName"), "iMail");
+        write_reg_sz(&aumid_key, Some("IconUri"), &app_icon_path.to_string_lossy());
+        write_reg_sz(&aumid_key, Some("IconBackgroundColor"), "FF141418");
+
+        // 2. Register `imail://` protocol so clicking a toast from Action Center jumps straight to the email
+        write_reg_sz("Software\\Classes\\imail", None, "URL:iMail Protocol");
+        write_reg_sz("Software\\Classes\\imail", Some("URL Protocol"), "");
+        write_reg_sz(
+            "Software\\Classes\\imail\\DefaultIcon",
+            None,
+            &format!("\"{exe_str}\",0"),
+        );
+        write_reg_sz(
+            "Software\\Classes\\imail\\shell\\open\\command",
+            None,
+            &format!("\"{exe_str}\" --open-url \"%1\""),
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = data_dir;
+    }
+    Ok(())
+}
+
+/// Parses `msg=<id>` from a protocol URL like `imail://open?msg=acc-1-1-42`.
+pub fn parse_open_msg_id_from_url(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url.trim()).ok()?;
+    if parsed.scheme() != "imail" {
+        return None;
+    }
+    for (k, v) in parsed.query_pairs() {
+        if k == "msg" && !v.trim().is_empty() {
+            return Some(v.into_owned());
+        }
+    }
+    None
+}
+
+/// Writes a pending deep-link message ID to IPC file in persistent data_dir so the running instance opens it.
+pub fn write_pending_open_msg(data_dir: &Path, msg_id: &str) {
+    let ipc_path = data_dir.join("ipc_open_msg.txt");
+    let _ = std::fs::write(ipc_path, msg_id);
+}
+
+/// Atomically reads & deletes any pending deep-link message ID requested by a clicked Windows Toast.
+pub fn consume_pending_open_msg(data_dir: &Path) -> Option<String> {
+    let ipc_path = data_dir.join("ipc_open_msg.txt");
+    if !ipc_path.exists() {
+        return None;
+    }
+    let content = std::fs::read_to_string(&ipc_path).ok()?;
+    let _ = std::fs::remove_file(&ipc_path);
+    let trimmed = content.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Sends a native Windows 10/11 Toast notification with:
+/// - Registered `iMail.Desktop` AUMID (displays custom iMail AppIcon in the Toast header & Action Center)
+/// - Optional independent circular Sender Avatar (`placement="appLogoOverride" hint-crop="circle"`)
+/// - Protocol deep-link (`imail://open?msg=<id>`) so clicking in Action Center jumps right to the email!
+pub fn show_mail_toast_notification(
+    msg_id: &str,
+    sender_name: &str,
+    subject: &str,
+    snippet: &str,
+    avatar_path: Option<&Path>,
+) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let t = title.replace('\'', " ");
-        let b = body.replace('\'', " ");
+
+        let mut launch_url = url::Url::parse("imail://open").unwrap();
+        launch_url.query_pairs_mut().append_pair("msg", msg_id);
+        let launch_escaped = xml_escape(launch_url.as_str());
+
+        let title_xml = xml_escape(&sender_name.chars().take(60).collect::<String>());
+        let subj_xml = xml_escape(&subject.chars().take(90).collect::<String>());
+        let snip_xml = xml_escape(&snippet.chars().take(120).collect::<String>());
+
+        let avatar_xml = avatar_path
+            .filter(|p| p.exists())
+            .and_then(|p| url::Url::from_file_path(p).ok())
+            .map(|u| {
+                format!(
+                    r#"<image placement="appLogoOverride" hint-crop="circle" src="{}" />"#,
+                    xml_escape(u.as_str())
+                )
+            })
+            .unwrap_or_default();
+
+        let toast_xml = format!(
+            r#"<toast activationType="protocol" launch="{launch_escaped}"><visual><binding template="ToastGeneric">{avatar_xml}<text>{title_xml}</text><text>{subj_xml}</text><text>{snip_xml}</text></binding></visual></toast>"#
+        );
+
+        let ps_xml = toast_xml.replace('\'', "''");
         let script = format!(
             "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null; \
-             $tpl = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02); \
-             $nodes = $tpl.GetElementsByTagName('text'); \
-             $nodes.Item(0).AppendChild($tpl.CreateTextNode('{t}')) > $null; \
-             $nodes.Item(1).AppendChild($tpl.CreateTextNode('{b}')) > $null; \
-             $toast = [Windows.UI.Notifications.ToastNotification]::new($tpl); \
-             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('iMail').Show($toast)"
+             [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null; \
+             $doc = [Windows.Data.Xml.Dom.XmlDocument]::new(); \
+             $doc.LoadXml('{ps_xml}'); \
+             $toast = [Windows.UI.Notifications.ToastNotification]::new($doc); \
+             [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{IMAIL_AUMID}').Show($toast)"
         );
+
         let _ = std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
             .creation_flags(CREATE_NO_WINDOW)
@@ -276,8 +438,13 @@ pub fn show_windows_notification(title: &str, body: &str) {
     }
     #[cfg(not(windows))]
     {
-        let _ = (title, body);
+        let _ = (msg_id, sender_name, subject, snippet, avatar_path);
     }
+}
+
+/// Sends a lightweight Windows notification (non-blocking, no admin required).
+pub fn show_windows_notification(title: &str, body: &str) {
+    show_mail_toast_notification("", title, body, "", None);
 }
 
 #[cfg(windows)]
@@ -420,5 +587,19 @@ pub fn warn_if_on_c_drive(path: &std::path::Path) {
         if s.to_ascii_uppercase().starts_with("C:") {
             warn!("Data directory {} is on C: drive!", s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_imail_protocol_open_url() {
+        assert_eq!(
+            parse_open_msg_id_from_url("imail://open?msg=acc-123-1-99"),
+            Some("acc-123-1-99".to_string())
+        );
+        assert_eq!(parse_open_msg_id_from_url("https://example.com?msg=1"), None);
     }
 }
