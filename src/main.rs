@@ -153,8 +153,13 @@ fn main() {
     let minimize_to_tray = Arc::new(AtomicBool::new(init_settings.minimize_to_tray_on_close));
     let quit_requested = Arc::new(AtomicBool::new(false));
 
+    let initial_poll_secs = if init_settings.default_poll_interval_secs >= 300 {
+        30
+    } else {
+        init_settings.default_poll_interval_secs
+    };
     let creds = Arc::new(CredentialStore::new(&data_dir));
-    let sync_manager = Arc::new(SyncManager::new());
+    let sync_manager = Arc::new(SyncManager::with_poll_interval(initial_poll_secs));
 
     #[cfg(windows)]
     let tray = platform_windows::SystemTrayHandle::create().ok().map(Arc::new);

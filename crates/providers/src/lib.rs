@@ -211,7 +211,7 @@ pub fn default_server_config(kind: ProviderKind) -> ServerConfig {
         imap_port: t.imap_port,
         use_tls: true,
         idle_enabled: true,
-        poll_interval_secs: 300,
+        poll_interval_secs: 30,
         initial_sync_days: 30,
     }
 }

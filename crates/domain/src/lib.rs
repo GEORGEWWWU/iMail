@@ -113,7 +113,7 @@ impl Default for ServerConfig {
             imap_port: 993,
             use_tls: true,
             idle_enabled: true,
-            poll_interval_secs: 300,
+            poll_interval_secs: 30,
             initial_sync_days: 30,
         }
     }
@@ -318,7 +318,7 @@ impl Default for AppSettings {
             notifications_enabled: true,
             minimize_to_tray_on_close: true,
             block_remote_images_by_default: true,
-            default_poll_interval_secs: 300,
+            default_poll_interval_secs: 30,
             max_body_cache_mb: 128,
             auto_start_enabled: false,
             sidebar_collapsed: false,

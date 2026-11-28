@@ -3,6 +3,7 @@ use crate::ui::components::*;
 use crate::ui::theme::{Palette, lucide_icon};
 use domain::*;
 use gpui_kit::assets::IconName;
+use gpui_kit::base::{ElementExt as BaseElementExt, SelectableText, TextSelection};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
@@ -191,6 +192,13 @@ struct ToastState {
     opacity: f32,
 }
 
+#[derive(Clone)]
+struct ReaderContextMenu {
+    position: Point<Pixels>,
+    selected_text: String,
+    link_href: Option<String>,
+}
+
 /// Compact, modern, theme-synced GPUI popup menu for the Windows system tray right-click.
 struct TrayMenuPopup {
     theme_mode: ThemeMode,
@@ -359,6 +367,7 @@ pub struct IMailApp {
     // Icon interaction animation epochs
     sync_anim_epoch: usize,
     sync_in_flight: bool,
+    manual_sync_pending: usize,
     theme_anim_epoch: usize,
     sidebar_anim_epoch: usize,
     locale_anim_epoch: usize,
@@ -367,6 +376,9 @@ pub struct IMailApp {
     selected_detail: Option<MessageDetail>,
     reader_plain_mode: bool,
     allowed_remote_images: HashSet<String>,
+    reader_focus: FocusHandle,
+    reader_doc_epoch: usize,
+    reader_context_menu: Option<ReaderContextMenu>,
 
     search_input: Entity<InputState>,
     active_search: String,
@@ -420,6 +432,11 @@ impl IMailApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut settings = db.load_settings().unwrap_or_default();
+        if settings.default_poll_interval_secs >= 300 {
+            settings.default_poll_interval_secs = 30;
+            let _ = db.save_settings(&settings);
+        }
+        sync_manager.set_poll_interval_secs(settings.default_poll_interval_secs);
         if let Some(t) = initial_theme {
             settings.theme = t;
         }
@@ -476,21 +493,47 @@ impl IMailApp {
 
                 // 2. SyncEngine live events (auto-refresh UI + dispatch native Windows Toast notifications)
                 let mut need_reload = false;
+                let mut completed_count = 0usize;
                 let mut incoming_notices: Vec<NewMailNotice> = Vec::new();
-                while let Ok(ev) = sync_rx.try_recv() {
-                    match ev {
-                        SyncEvent::AccountUpdated(_) => {
+                loop {
+                    match sync_rx.try_recv() {
+                        Ok(SyncEvent::AccountUpdated(_)) => {
                             need_reload = true;
                         }
-                        SyncEvent::NewMessages(mut notices) => {
+                        Ok(SyncEvent::NewMessages(mut notices)) => {
                             need_reload = true;
                             incoming_notices.append(&mut notices);
                         }
+                        Ok(SyncEvent::SyncCompleted { .. }) => {
+                            need_reload = true;
+                            completed_count += 1;
+                        }
+                        Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
+                            need_reload = true;
+                        }
+                        Err(_) => break,
                     }
                 }
-                if need_reload || !incoming_notices.is_empty() {
+                if need_reload || completed_count > 0 || !incoming_notices.is_empty() {
                     let _ = this.update(cx, |this, cx| {
-                        this.sync_in_flight = false;
+                        let had_manual_pending = this.manual_sync_pending > 0;
+                        if completed_count > 0 {
+                            this.manual_sync_pending =
+                                this.manual_sync_pending.saturating_sub(completed_count);
+                            if this.manual_sync_pending == 0 {
+                                this.sync_in_flight = false;
+                                if had_manual_pending {
+                                    let done_msg = if this.settings.locale == Locale::ZhCn {
+                                        "同步完成"
+                                    } else {
+                                        "Sync completed"
+                                    };
+                                    this.show_toast(true, done_msg, cx);
+                                }
+                            }
+                        } else if !had_manual_pending {
+                            this.sync_in_flight = false;
+                        }
                         this.reload_all();
                         if this.settings.notifications_enabled && !incoming_notices.is_empty() {
                             for notice in incoming_notices.iter().take(3) {
@@ -600,6 +643,7 @@ impl IMailApp {
             reader_scroll: SmoothScroll::new(),
             sync_anim_epoch: 0,
             sync_in_flight: false,
+            manual_sync_pending: 0,
             theme_anim_epoch: 0,
             sidebar_anim_epoch: 0,
             locale_anim_epoch: 0,
@@ -607,6 +651,9 @@ impl IMailApp {
             selected_detail: None,
             reader_plain_mode: false,
             allowed_remote_images: HashSet::new(),
+            reader_focus: cx.focus_handle(),
+            reader_doc_epoch: 1,
+            reader_context_menu: None,
             search_input,
             active_search: String::new(),
             show_add_dialog,
@@ -660,6 +707,8 @@ impl IMailApp {
         let _ = self.db.set_read(msg_id, true);
         self.reload_messages();
         self.selected_detail = self.db.get_message_detail(msg_id).ok().flatten();
+        self.reader_doc_epoch = self.reader_doc_epoch.wrapping_add(1);
+        self.reader_context_menu = None;
         self.reader_scroll.reset_to_top();
     }
 
@@ -729,46 +778,40 @@ impl IMailApp {
 
     fn trigger_sync_all(&mut self, cx: &mut Context<Self>) {
         self.sync_anim_epoch += 1;
+        let epoch = self.sync_anim_epoch;
         let enabled_accs: Vec<Account> = self.accounts.iter().filter(|a| a.enabled).cloned().collect();
         if enabled_accs.is_empty() {
             self.show_toast(false, "请先连接一个邮箱账号后再同步", cx);
         } else {
             self.sync_in_flight = true;
-            let db = self.db.clone();
-            let creds = self.creds.clone();
-            let rt = self.rt.clone();
-            self.show_toast(true, "正在同步所有已启用邮箱…", cx);
+            self.manual_sync_pending = enabled_accs.len();
+            for acc in enabled_accs {
+                self.sync_manager.ensure_account_actor(
+                    &self.rt,
+                    acc,
+                    self.db.clone(),
+                    self.creds.clone(),
+                );
+            }
+            self.sync_manager.trigger_sync_now(None);
+            self.show_toast(
+                true,
+                if self.settings.locale == Locale::ZhCn {
+                    "正在立即拉取最新邮件…"
+                } else {
+                    "Checking for new mail..."
+                },
+                cx,
+            );
+            // Failsafe so refresh spinner never gets stuck indefinitely if offline
             cx.spawn(async move |this, cx| {
-                let all_notices = rt
-                    .spawn(async move {
-                        let mut collected = Vec::new();
-                        for acc in enabled_accs {
-                            if let Ok((_, mut notices)) =
-                                sync_engine::sync_account_inbox(&acc, &db, &creds).await
-                            {
-                                collected.append(&mut notices);
-                            }
-                        }
-                        collected
-                    })
-                    .await
-                    .unwrap_or_default();
+                cx.background_executor().timer(Duration::from_secs(25)).await;
                 let _ = this.update(cx, |this, cx| {
-                    this.sync_in_flight = false;
-                    this.reload_all();
-                    if this.settings.notifications_enabled {
-                        for notice in all_notices.iter().take(3) {
-                            platform_windows::show_mail_toast_notification(
-                                &notice.msg_id,
-                                &notice.from_name,
-                                &notice.subject,
-                                &notice.snippet,
-                                notice.avatar_path.as_deref(),
-                            );
-                        }
+                    if this.sync_anim_epoch == epoch && this.sync_in_flight {
+                        this.sync_in_flight = false;
+                        this.manual_sync_pending = 0;
+                        cx.notify();
                     }
-                    this.show_toast(true, "同步完成", cx);
-                    cx.notify();
                 });
             })
             .detach();
@@ -850,7 +893,15 @@ impl IMailApp {
     }
 
     /// Click an email row: opens it; clicking the ALREADY open email closes the reader!
-    fn toggle_or_select_message(&mut self, msg_id: &str) {
+    fn toggle_or_select_message(
+        &mut self,
+        msg_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        TextSelection::clear(window, cx);
+        self.reader_doc_epoch = self.reader_doc_epoch.wrapping_add(1);
+        self.reader_context_menu = None;
         if self.selected_message_id.as_deref() == Some(msg_id) {
             self.selected_message_id = None;
             self.selected_detail = None;
@@ -861,6 +912,38 @@ impl IMailApp {
         self.reload_messages();
         self.selected_detail = self.db.get_message_detail(msg_id).ok().flatten();
         self.reader_scroll.reset_to_top();
+    }
+
+    fn copy_text_to_clipboard(
+        &mut self,
+        text: String,
+        toast_msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast(true, toast_msg, cx);
+    }
+
+    fn current_reader_full_text(&self) -> Option<String> {
+        let detail = self.selected_detail.as_ref()?;
+        if !self.reader_plain_mode {
+            if let Some(ref html) = detail.body_html {
+                let doc = mime_reader::html_to_safe_document(html);
+                let plain = mime_reader::safe_document_to_plain(&doc);
+                if !plain.trim().is_empty() {
+                    return Some(plain.trim().to_string());
+                }
+            }
+        }
+        let body = detail.body_text.trim();
+        if body.is_empty() {
+            Some(detail.summary.subject.clone())
+        } else {
+            Some(body.to_string())
+        }
     }
 
     /// Shows a compact, non-intrusive toast with smooth fade-in -> 2.2s hold -> fade-out auto-dismiss.
@@ -1716,8 +1799,8 @@ impl IMailApp {
                                     .items_start()
                                     .gap(px(8.0))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_or_select_message(&msg_id);
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.toggle_or_select_message(&msg_id, window, cx);
                                         cx.notify();
                                     }))
                                     .child(
@@ -2109,8 +2192,17 @@ impl IMailApp {
         let id_arch = msg_id.clone();
         let id_img = msg_id.clone();
         let reader_scrollbar = self.reader_scroll.render_thin_scrollbar(is_dark);
+        let ep = self.reader_doc_epoch;
+        let zh = self.settings.locale == Locale::ZhCn;
+        let sel_color = if is_dark {
+            hsla(212.0 / 360.0, 0.85, 0.56, 0.36)
+        } else {
+            hsla(212.0 / 360.0, 0.90, 0.54, 0.24)
+        };
 
         div()
+            .id("reader-panel")
+            .track_focus(&self.reader_focus)
             .flex_1()
             .min_w_0()
             .h_full()
@@ -2118,6 +2210,33 @@ impl IMailApp {
             .rounded(px(12.0))
             .flex()
             .flex_col()
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                if (ev.keystroke.modifiers.control || ev.keystroke.modifiers.platform)
+                    && key.eq_ignore_ascii_case("c")
+                {
+                    let selected = TextSelection::selected_text(window, cx).trim().to_string();
+                    if !selected.is_empty() {
+                        cx.stop_propagation();
+                        this.copy_text_to_clipboard(
+                            selected,
+                            if zh { "已复制选中内容" } else { "Copied selection" },
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                } else if key == "escape" {
+                    if this.reader_context_menu.is_some() {
+                        this.reader_context_menu = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if TextSelection::has_selection(window, cx) {
+                        TextSelection::clear(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }
+            }))
             .child(
                 div()
                     .h(px(46.0))
@@ -2207,6 +2326,41 @@ impl IMailApp {
                                         this.selected_detail = this.db.get_message_detail(&id_arch).ok().flatten();
                                         cx.notify();
                                     })),
+                            )
+                            .child(
+                                div()
+                                    .id("tb-copy")
+                                    .keep_text_selection("tb-copy-keep")
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .hover(|st| st.bg(p.bg_hover))
+                                    .active(|st| st.bg(p.bg_selected))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_secondary)
+                                    .child(lucide_icon(IconName::Copy, 13.5, p.text_secondary))
+                                    .child(s.copy_action)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let selected = TextSelection::selected_text(window, cx).trim().to_string();
+                                        if !selected.is_empty() {
+                                            this.copy_text_to_clipboard(
+                                                selected,
+                                                if zh { "已复制选中内容" } else { "Copied selection" },
+                                                cx,
+                                            );
+                                        } else if let Some(full) = this.current_reader_full_text() {
+                                            this.copy_text_to_clipboard(
+                                                full,
+                                                if zh { "已复制邮件正文" } else { "Copied message body" },
+                                                cx,
+                                            );
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
@@ -2228,7 +2382,10 @@ impl IMailApp {
                                         .text_size(px(12.0))
                                         .text_color(p.text_secondary)
                                         .child(if self.reader_plain_mode { s.html_mode } else { s.plain_mode })
-                                        .on_click(cx.listener(|this, _, _, cx| {
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            TextSelection::clear(window, cx);
+                                            this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
+                                            this.reader_context_menu = None;
                                             this.reader_plain_mode = !this.reader_plain_mode;
                                             cx.notify();
                                         })),
@@ -2246,7 +2403,10 @@ impl IMailApp {
                                     .hover(|st| st.bg(p.bg_hover))
                                     .active(|st| st.bg(p.bg_selected))
                                     .child(lucide_icon(IconName::X, 14.0, p.text_secondary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        TextSelection::clear(window, cx);
+                                        this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
+                                        this.reader_context_menu = None;
                                         this.selected_message_id = None;
                                         this.selected_detail = None;
                                         cx.notify();
@@ -2254,16 +2414,42 @@ impl IMailApp {
                             ),
                     ),
             )
-            // Smooth damped scrolling reader body + thin auto-fade scrollbar
+            // Smooth damped scrolling reader body + full drag-selection + right-click copy menu
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .relative()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            window.focus(&this.reader_focus, cx);
+                            if this.reader_context_menu.is_some() {
+                                this.reader_context_menu = None;
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            window.focus(&this.reader_focus, cx);
+                            let selected = TextSelection::selected_text(window, cx).trim().to_string();
+                            this.reader_context_menu = Some(ReaderContextMenu {
+                                position: ev.position,
+                                selected_text: selected,
+                                link_href: None,
+                            });
+                            cx.notify();
+                        }),
+                    )
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
                         if dy.abs() > 0.01 {
                             cx.stop_propagation();
+                            if this.reader_context_menu.is_some() {
+                                this.reader_context_menu = None;
+                            }
                             if this.reader_scroll.push_wheel(dy) {
                                 this.spawn_scroll_ticker(false, cx);
                             }
@@ -2284,10 +2470,18 @@ impl IMailApp {
                             .gap(px(16.0))
                             .child(
                                 div()
+                                    .cursor_text()
                                     .text_size(px(20.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child(msg.subject.clone()),
+                                    .child(
+                                        SelectableText::new(
+                                            SharedString::from(format!("r-{ep}-subj")),
+                                            msg.subject.clone(),
+                                        )
+                                        .document_order(0)
+                                        .selection_color(sel_color),
+                                    ),
                             )
                             .child(
                                 div()
@@ -2306,26 +2500,48 @@ impl IMailApp {
                                             .min_w_0()
                                             .child(
                                                 div()
+                                                    .cursor_text()
                                                     .text_size(px(13.5))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(p.text_primary)
-                                                    .truncate()
-                                                    .child(format!("{} <{}>", msg.from_name, msg.from_addr)),
+                                                    .child(
+                                                        SelectableText::new(
+                                                            SharedString::from(format!("r-{ep}-from")),
+                                                            format!("{} <{}>", msg.from_name, msg.from_addr),
+                                                        )
+                                                        .document_order(1)
+                                                        .selection_color(sel_color),
+                                                    ),
                                             )
                                             .child(
                                                 div()
+                                                    .cursor_text()
                                                     .text_size(px(12.0))
                                                     .text_color(p.text_muted)
-                                                    .truncate()
-                                                    .child(format!("To: {}", msg.to_addr)),
+                                                    .child(
+                                                        SelectableText::new(
+                                                            SharedString::from(format!("r-{ep}-to")),
+                                                            format!("To: {}", msg.to_addr),
+                                                        )
+                                                        .document_order(2)
+                                                        .selection_color(sel_color),
+                                                    ),
                                             ),
                                     )
                                     .child(
                                         div()
+                                            .cursor_text()
                                             .text_size(px(11.5))
                                             .text_color(p.text_muted)
                                             .flex_shrink_0()
-                                            .child(format_full_time(msg.date_ts)),
+                                            .child(
+                                                SelectableText::new(
+                                                    SharedString::from(format!("r-{ep}-date")),
+                                                    format_full_time(msg.date_ts),
+                                                )
+                                                .document_order(3)
+                                                .selection_color(sel_color),
+                                            ),
                                     ),
                             )
                             .when(remote_count > 0 || stripped_count > 0, |el| {
@@ -2400,141 +2616,275 @@ impl IMailApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.0))
-                                    .children(doc.blocks.into_iter().enumerate().map(|(bi, block)| match block {
-                                        SafeBlock::Heading { level, text } => div()
-                                            .text_size(if level == 1 { px(18.0) } else if level == 2 { px(16.0) } else { px(14.5) })
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.text_primary)
-                                            .pt(px(4.0))
-                                            .child(text)
-                                            .into_any_element(),
-                                        SafeBlock::Paragraph(text) => div()
-                                            .text_size(px(14.0))
-                                            .line_height(px(22.0))
-                                            .text_color(p.text_primary)
-                                            .child(text)
-                                            .into_any_element(),
-                                        SafeBlock::BulletItem(text) => div()
-                                            .pl(px(10.0))
-                                            .flex()
-                                            .items_start()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .mt(px(8.0))
-                                                    .size(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(p.text_muted)
-                                                    .flex_shrink_0(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .text_size(px(13.5))
-                                                    .line_height(px(21.0))
-                                                    .text_color(p.text_primary)
-                                                    .child(text),
-                                            )
-                                            .into_any_element(),
-                                        SafeBlock::Quote(text) => div()
-                                            .px(px(14.0))
-                                            .py(px(10.0))
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_subtle)
-                                            .text_size(px(13.0))
-                                            .text_color(p.text_secondary)
-                                            .child(text)
-                                            .into_any_element(),
-                                        SafeBlock::Code(text) => div()
-                                            .px(px(12.0))
-                                            .py(px(8.0))
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_subtle)
-                                            .text_size(px(12.5))
-                                            .text_color(p.text_primary)
-                                            .child(text)
-                                            .into_any_element(),
-                                        SafeBlock::Link { text, href, domain } => {
-                                            let href_clone = href.clone();
-                                            div()
-                                                .id(SharedString::from(format!("safe-link-{bi}")))
+                                    .children(doc.blocks.into_iter().enumerate().map(|(bi, block)| {
+                                        let order = 10 + bi as u64;
+                                        match block {
+                                            SafeBlock::Heading { level, text } => div()
+                                                .cursor_text()
+                                                .text_size(if level == 1 { px(18.0) } else if level == 2 { px(16.0) } else { px(14.5) })
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(p.text_primary)
+                                                .pt(px(4.0))
+                                                .child(
+                                                    SelectableText::new(
+                                                        SharedString::from(format!("r-{ep}-blk-{bi}")),
+                                                        text,
+                                                    )
+                                                    .document_order(order)
+                                                    .selection_color(sel_color),
+                                                )
+                                                .into_any_element(),
+                                            SafeBlock::Paragraph(text) => div()
+                                                .cursor_text()
+                                                .text_size(px(14.0))
+                                                .line_height(px(22.0))
+                                                .text_color(p.text_primary)
+                                                .child(
+                                                    SelectableText::new(
+                                                        SharedString::from(format!("r-{ep}-blk-{bi}")),
+                                                        text,
+                                                    )
+                                                    .document_order(order)
+                                                    .selection_color(sel_color),
+                                                )
+                                                .into_any_element(),
+                                            SafeBlock::BulletItem(text) => div()
+                                                .pl(px(10.0))
+                                                .flex()
+                                                .items_start()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .mt(px(8.0))
+                                                        .size(px(4.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(p.text_muted)
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .cursor_text()
+                                                        .text_size(px(13.5))
+                                                        .line_height(px(21.0))
+                                                        .text_color(p.text_primary)
+                                                        .child(
+                                                            SelectableText::new(
+                                                                SharedString::from(format!("r-{ep}-blk-{bi}")),
+                                                                text,
+                                                            )
+                                                            .document_order(order)
+                                                            .selection_color(sel_color),
+                                                        ),
+                                                )
+                                                .into_any_element(),
+                                            SafeBlock::Quote(text) => div()
+                                                .px(px(14.0))
+                                                .py(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(p.bg_subtle)
+                                                .cursor_text()
+                                                .text_size(px(13.0))
+                                                .line_height(px(20.0))
+                                                .text_color(p.text_secondary)
+                                                .child(
+                                                    SelectableText::new(
+                                                        SharedString::from(format!("r-{ep}-blk-{bi}")),
+                                                        text,
+                                                    )
+                                                    .document_order(order)
+                                                    .selection_color(sel_color),
+                                                )
+                                                .into_any_element(),
+                                            SafeBlock::Code(text) => div()
                                                 .px(px(12.0))
                                                 .py(px(8.0))
                                                 .rounded(px(8.0))
                                                 .bg(p.bg_subtle)
-                                                .hover(|st| st.bg(p.bg_hover))
-                                                .active(|st| st.bg(p.bg_selected))
+                                                .cursor_text()
+                                                .text_size(px(12.5))
+                                                .line_height(px(19.0))
+                                                .text_color(p.text_primary)
+                                                .child(
+                                                    SelectableText::new(
+                                                        SharedString::from(format!("r-{ep}-blk-{bi}")),
+                                                        text,
+                                                    )
+                                                    .document_order(order)
+                                                    .selection_color(sel_color),
+                                                )
+                                                .into_any_element(),
+                                            SafeBlock::Link { text, href, domain } => {
+                                                let href_open = href.clone();
+                                                let href_copy = href.clone();
+                                                let href_ctx = href.clone();
+                                                let domain_toast = domain.clone();
+                                                div()
+                                                    .id(SharedString::from(format!("safe-link-{bi}")))
+                                                    .px(px(12.0))
+                                                    .py(px(8.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(p.bg_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(10.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Right,
+                                                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                                            cx.stop_propagation();
+                                                            window.focus(&this.reader_focus, cx);
+                                                            let selected = TextSelection::selected_text(window, cx)
+                                                                .trim()
+                                                                .to_string();
+                                                            this.reader_context_menu = Some(ReaderContextMenu {
+                                                                position: ev.position,
+                                                                selected_text: selected,
+                                                                link_href: Some(href_ctx.clone()),
+                                                            });
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .cursor_text()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.accent_blue)
+                                                                    .child(
+                                                                        SelectableText::new(
+                                                                            SharedString::from(format!("r-{ep}-blk-{bi}")),
+                                                                            text,
+                                                                        )
+                                                                        .document_order(order)
+                                                                        .selection_color(sel_color),
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(p.text_muted)
+                                                                    .truncate()
+                                                                    .child(format!("{} · {}", domain, s.open_link_hint)),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(4.0))
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!("copy-link-{bi}")))
+                                                                    .size(px(26.0))
+                                                                    .rounded(px(6.0))
+                                                                    .hover(|st| st.bg(p.bg_hover))
+                                                                    .active(|st| st.bg(p.bg_selected))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .child(lucide_icon(IconName::Copy, 13.0, p.text_secondary))
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.copy_text_to_clipboard(
+                                                                            href_copy.clone(),
+                                                                            if zh { "已复制链接地址" } else { "Link URL copied" },
+                                                                            cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id(SharedString::from(format!("open-link-{bi}")))
+                                                                    .size(px(26.0))
+                                                                    .rounded(px(6.0))
+                                                                    .hover(|st| st.bg(p.bg_hover))
+                                                                    .active(|st| st.bg(p.bg_selected))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .cursor_pointer()
+                                                                    .child(lucide_icon(IconName::ArrowUpRight, 14.0, p.accent_blue))
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        match platform_windows::open_external_url(&href_open) {
+                                                                            Ok(_) => this.show_toast(true, format!("已在浏览器打开: {domain_toast}"), cx),
+                                                                            Err(e) => this.show_toast(false, format!("链接打开失败: {e}"), cx),
+                                                                        }
+                                                                        cx.notify();
+                                                                    })),
+                                                            ),
+                                                    )
+                                                    .into_any_element()
+                                            }
+                                            SafeBlock::RemoteImage { src, alt, domain } => div()
+                                                .px(px(12.0))
+                                                .py(px(9.0))
+                                                .rounded(px(8.0))
+                                                .bg(p.bg_subtle)
                                                 .flex()
                                                 .items_center()
-                                                .justify_between()
-                                                .gap(px(10.0))
-                                                .cursor_pointer()
+                                                .gap(px(8.0))
+                                                .child(lucide_icon(IconName::EyeOff, 14.0, p.text_muted))
                                                 .child(
                                                     div()
-                                                        .flex()
-                                                        .flex_col()
+                                                        .flex_1()
                                                         .min_w_0()
+                                                        .cursor_text()
+                                                        .text_size(px(12.0))
+                                                        .text_color(p.text_secondary)
                                                         .child(
-                                                            div()
-                                                                .text_size(px(13.0))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(p.accent_blue)
-                                                                .truncate()
-                                                                .child(text),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.0))
-                                                                .text_color(p.text_muted)
-                                                                .child(format!("{} · {}", domain, s.open_link_hint)),
+                                                            SelectableText::new(
+                                                                SharedString::from(format!("r-{ep}-blk-{bi}")),
+                                                                if allow_remote {
+                                                                    format!("远程图片 ({domain}): {alt} — {src}")
+                                                                } else {
+                                                                    format!("已拦截远程图片: {alt} ({domain})")
+                                                                },
+                                                            )
+                                                            .document_order(order)
+                                                            .selection_color(sel_color),
                                                         ),
                                                 )
-                                                .child(lucide_icon(IconName::ArrowUpRight, 14.0, p.text_muted))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    match platform_windows::open_external_url(&href_clone) {
-                                                        Ok(_) => this.show_toast(true, format!("已在浏览器打开: {domain}"), cx),
-                                                        Err(e) => this.show_toast(false, format!("链接打开失败: {e}"), cx),
-                                                    }
-                                                    cx.notify();
-                                                }))
-                                                .into_any_element()
+                                                .into_any_element(),
                                         }
-                                        SafeBlock::RemoteImage { src, alt, domain } => div()
-                                            .px(px(12.0))
-                                            .py(px(9.0))
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_subtle)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(lucide_icon(IconName::EyeOff, 14.0, p.text_muted))
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .text_size(px(12.0))
-                                                    .text_color(p.text_secondary)
-                                                    .child(if allow_remote {
-                                                        format!("远程图片 ({domain}): {alt} — {src}")
-                                                    } else {
-                                                        format!("已拦截远程图片: {alt} ({domain})")
-                                                    }),
-                                            )
-                                            .into_any_element(),
                                     }))
                                     .into_any_element()
                             } else {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(8.0))
-                                    .children(detail.body_text.lines().map(|line| {
+                                    .gap(px(6.0))
+                                    .children(detail.body_text.lines().enumerate().map(|(li, line)| {
+                                        if line.trim().is_empty() {
+                                            return div().h(px(10.0)).into_any_element();
+                                        }
                                         let is_quote = line.trim_start().starts_with('>');
                                         div()
+                                            .cursor_text()
                                             .text_size(px(14.0))
                                             .line_height(px(22.0))
                                             .text_color(if is_quote { p.text_muted } else { p.text_primary })
-                                            .child(if line.is_empty() { " ".to_string() } else { line.to_string() })
+                                            .child(
+                                                SelectableText::new(
+                                                    SharedString::from(format!("r-{ep}-ln-{li}")),
+                                                    line.to_string(),
+                                                )
+                                                .document_order(10 + li as u64)
+                                                .selection_color(sel_color),
+                                            )
+                                            .into_any_element()
                                     }))
                                     .into_any_element()
                             })
@@ -2609,6 +2959,279 @@ impl IMailApp {
                     .when_some(reader_scrollbar, |el, bar| el.child(bar)),
             )
             .into_any_element()
+    }
+
+    fn render_reader_context_menu(
+        &self,
+        menu: &ReaderContextMenu,
+        p: Palette,
+        is_dark: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let s = strings(self.settings.locale);
+        let zh = self.settings.locale == Locale::ZhCn;
+        let has_sel = !menu.selected_text.is_empty();
+        let selected_text = menu.selected_text.clone();
+        let link_href = menu.link_href.clone();
+        let subject_text = self
+            .selected_detail
+            .as_ref()
+            .map(|d| d.summary.subject.clone())
+            .unwrap_or_default();
+        let sender_email = self
+            .selected_detail
+            .as_ref()
+            .map(|d| d.summary.from_addr.clone())
+            .unwrap_or_default();
+
+        let vp = window.viewport_size();
+        let vp_w: f32 = vp.width.into();
+        let vp_h: f32 = vp.height.into();
+        let menu_w = 192.0_f32;
+        let item_count = 3
+            + usize::from(has_sel) * 2
+            + usize::from(link_href.is_some());
+        let menu_h = (item_count as f32) * 32.0 + 14.0;
+        let raw_x: f32 = menu.position.x.into();
+        let raw_y: f32 = menu.position.y.into();
+        let left = raw_x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let top = raw_y.clamp(8.0, (vp_h - menu_h - 8.0).max(8.0));
+        let menu_bg = if is_dark { rgb(0x1E1E22) } else { rgb(0xFFFFFF) };
+
+        div()
+            .id("reader-ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.reader_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.reader_context_menu = None;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("reader-ctx-menu")
+                    .occlude()
+                    .keep_text_selection("reader-ctx-keep")
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(menu_w))
+                    .p(px(5.0))
+                    .rounded(px(10.0))
+                    .bg(menu_bg)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .when(has_sel, |el| {
+                        let sel_copy = selected_text.clone();
+                        el.child(
+                            div()
+                                .id("ctx-copy-sel")
+                                .h(px(30.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .hover(|st| st.bg(p.bg_hover))
+                                .active(|st| st.bg(p.bg_selected))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(lucide_icon(IconName::Copy, 13.0, p.accent_green))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text_primary)
+                                                .child(s.copy_selection),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child("Ctrl+C"),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reader_context_menu = None;
+                                    this.copy_text_to_clipboard(
+                                        sel_copy.clone(),
+                                        if zh { "已复制选中内容" } else { "Copied selection" },
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when_some(link_href, |el, href| {
+                        el.child(
+                            div()
+                                .id("ctx-copy-link")
+                                .h(px(30.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .hover(|st| st.bg(p.bg_hover))
+                                .active(|st| st.bg(p.bg_selected))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .child(lucide_icon(IconName::Link, 13.0, p.accent_blue))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_primary)
+                                        .child(s.copy_link),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.reader_context_menu = None;
+                                    this.copy_text_to_clipboard(
+                                        href.clone(),
+                                        if zh { "已复制链接地址" } else { "Link URL copied" },
+                                        cx,
+                                    );
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("ctx-copy-body")
+                            .h(px(30.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .hover(|st| st.bg(p.bg_hover))
+                            .active(|st| st.bg(p.bg_selected))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .child(lucide_icon(IconName::FileText, 13.0, p.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_primary)
+                                    .child(s.copy_body),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reader_context_menu = None;
+                                if let Some(full) = this.current_reader_full_text() {
+                                    this.copy_text_to_clipboard(
+                                        full,
+                                        if zh { "已复制邮件正文" } else { "Copied message body" },
+                                        cx,
+                                    );
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-copy-subj")
+                            .h(px(30.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .hover(|st| st.bg(p.bg_hover))
+                            .active(|st| st.bg(p.bg_selected))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .child(lucide_icon(IconName::Mail, 13.0, p.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_primary)
+                                    .child(s.copy_subject),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reader_context_menu = None;
+                                this.copy_text_to_clipboard(
+                                    subject_text.clone(),
+                                    if zh { "已复制邮件主题" } else { "Copied subject" },
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-copy-sender")
+                            .h(px(30.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .hover(|st| st.bg(p.bg_hover))
+                            .active(|st| st.bg(p.bg_selected))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .cursor_pointer()
+                            .child(lucide_icon(IconName::User, 13.0, p.text_secondary))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(p.text_primary)
+                                    .child(s.copy_sender),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.reader_context_menu = None;
+                                this.copy_text_to_clipboard(
+                                    sender_email.clone(),
+                                    if zh { "已复制发件人邮箱" } else { "Copied sender email" },
+                                    cx,
+                                );
+                                cx.notify();
+                            })),
+                    )
+                    .when(has_sel, |el| {
+                        el.child(
+                            div()
+                                .id("ctx-clear-sel")
+                                .h(px(30.0))
+                                .px(px(9.0))
+                                .rounded(px(6.0))
+                                .hover(|st| st.bg(p.bg_hover))
+                                .active(|st| st.bg(p.bg_selected))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .cursor_pointer()
+                                .child(lucide_icon(IconName::X, 13.0, p.text_muted))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(p.text_secondary)
+                                        .child(s.clear_selection),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    TextSelection::clear(window, cx);
+                                    this.reader_context_menu = None;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
     }
 
     fn render_flat_switch(id: &'static str, checked: bool, p: Palette) -> Stateful<Div> {
@@ -2770,6 +3393,199 @@ impl IMailApp {
                                     ),
                             ),
                     )
+                    // Section 1.5: Realtime IMAP IDLE & Auto-Sync
+                    .child({
+                        let interval_options: [(u64, &str); 4] = if zh {
+                            [(15, "15 秒"), (30, "30 秒"), (60, "60 秒"), (180, "3 分钟")]
+                        } else {
+                            [(15, "15s"), (30, "30s"), (60, "60s"), (180, "3m")]
+                        };
+                        let active_secs = self.settings.default_poll_interval_secs;
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_muted)
+                                    .child(s.sync_realtime_section),
+                            )
+                            .child(
+                                div()
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(p.bg_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(16.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_primary)
+                                                            .child(s.sync_idle_label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(p.text_muted)
+                                                            .child(s.sync_idle_desc),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(999.0))
+                                                    .bg(p.accent_green_soft)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .size(px(6.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.accent_green),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.accent_green)
+                                                            .child(if zh { "实时运行中" } else { "Active" }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(16.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_primary)
+                                                            .child(s.sync_interval_label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(p.text_muted)
+                                                            .child(s.sync_interval_desc),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .p(px(3.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(p.bg_field)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(3.0))
+                                                    .flex_shrink_0()
+                                                    .children(interval_options.into_iter().enumerate().map(|(ii, (secs, label))| {
+                                                        let active = active_secs == secs;
+                                                        div()
+                                                            .id(SharedString::from(format!("set-poll-{ii}")))
+                                                            .px(px(10.0))
+                                                            .py(px(5.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(if active { p.bg_surface } else { rgba(0x00000000) })
+                                                            .hover(|st| st.bg(if active { p.bg_surface } else { p.bg_hover }))
+                                                            .text_color(if active { p.text_primary } else { p.text_secondary })
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .cursor_pointer()
+                                                            .child(label)
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.settings.default_poll_interval_secs = secs;
+                                                                let _ = this.db.save_settings(&this.settings);
+                                                                this.sync_manager.set_poll_interval_secs(secs);
+                                                                this.show_toast(
+                                                                    true,
+                                                                    if zh {
+                                                                        format!("自动检查频率已更新为 {label}")
+                                                                    } else {
+                                                                        format!("Sync interval updated to {label}")
+                                                                    },
+                                                                    cx,
+                                                                );
+                                                                cx.notify();
+                                                            }))
+                                                    })),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(16.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_primary)
+                                                            .child(s.notifications_label),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(11.5))
+                                                            .text_color(p.text_muted)
+                                                            .child(s.notifications_desc),
+                                                    ),
+                                            )
+                                            .child(
+                                                Self::render_flat_switch(
+                                                    "toggle-notifications",
+                                                    self.settings.notifications_enabled,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    let next = !this.settings.notifications_enabled;
+                                                    this.settings.notifications_enabled = next;
+                                                    let _ = this.db.save_settings(&this.settings);
+                                                    this.show_toast(
+                                                        true,
+                                                        if next {
+                                                            if zh { "已开启新邮件系统弹窗通知" } else { "Desktop notifications enabled" }
+                                                        } else {
+                                                            if zh { "已关闭新邮件系统弹窗通知" } else { "Desktop notifications muted" }
+                                                        },
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                            ),
+                                    ),
+                            )
+                    })
                     // Section 2: System Startup & Background Tray Persistence
                     .child(
                         div()
@@ -3014,8 +3830,21 @@ impl IMailApp {
                                                     .cursor_pointer()
                                                     .child(if enabled { "已启用" } else { "已停用" })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let _ = this.db.set_account_enabled(&aid_toggle, !enabled);
+                                                        let next_enabled = !enabled;
+                                                        let _ = this.db.set_account_enabled(&aid_toggle, next_enabled);
                                                         this.reload_all();
+                                                        if next_enabled {
+                                                            if let Some(acc) = this.accounts.iter().find(|a| a.id == aid_toggle).cloned() {
+                                                                this.sync_manager.spawn_account_actor(
+                                                                    &this.rt,
+                                                                    acc,
+                                                                    this.db.clone(),
+                                                                    this.creds.clone(),
+                                                                );
+                                                            }
+                                                        } else {
+                                                            this.sync_manager.stop_account_actor(&aid_toggle);
+                                                        }
                                                         cx.notify();
                                                     })),
                                             )
@@ -3031,6 +3860,7 @@ impl IMailApp {
                                                     .cursor_pointer()
                                                     .child("删除")
                                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.sync_manager.stop_account_actor(&aid_del);
                                                         let _ = this.creds.delete(&cred_ref);
                                                         let _ = this.db.delete_account(&aid_del);
                                                         this.selected_message_id = None;
@@ -3431,22 +4261,29 @@ impl IMailApp {
                                         }
                                         match kind {
                                             ConfirmModalKind::ClearMailCache => {
+                                                TextSelection::clear(window, cx);
                                                 let _ = this.db.clear_mail_cache();
                                                 this.selected_message_id = None;
                                                 this.selected_detail = None;
+                                                this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
+                                                this.reader_context_menu = None;
                                                 this.page = 0;
                                                 this.list_scroll.reset_to_top();
                                                 this.confirm_modal = None;
                                                 this.confirm_checked = false;
                                                 this.reload_all();
-                                                this.show_toast(true, "已清理本地邮件缓存，已配置账号完好保留", cx);
+                                                this.sync_manager.trigger_sync_now(None);
+                                                this.show_toast(true, "已清理本地邮件缓存，正在自动重新拉取最新邮件", cx);
                                             }
                                             ConfirmModalKind::ResetToDefaults => {
+                                                TextSelection::clear(window, cx);
+                                                this.sync_manager.stop_all_actors();
                                                 for acc in &this.accounts {
                                                     let _ = this.creds.delete(&acc.credential_ref);
                                                 }
                                                 let _ = this.db.reset_to_defaults();
                                                 this.settings = AppSettings::default();
+                                                this.sync_manager.set_poll_interval_secs(this.settings.default_poll_interval_secs);
                                                 this.settings.auto_start_enabled =
                                                     platform_windows::is_auto_start_enabled();
                                                 this.minimize_to_tray_flag.store(
@@ -3457,6 +4294,8 @@ impl IMailApp {
                                                 sync_component_theme(this.settings.theme, window, cx);
                                                 this.selected_message_id = None;
                                                 this.selected_detail = None;
+                                                this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
+                                                this.reader_context_menu = None;
                                                 this.page = 0;
                                                 this.list_scroll.reset_to_top();
                                                 this.confirm_modal = None;
@@ -4141,6 +4980,9 @@ impl Render for IMailApp {
                                 })),
                         ),
                 )
+            })
+            .when_some(self.reader_context_menu.clone(), |el, menu| {
+                el.child(self.render_reader_context_menu(&menu, p, is_dark, window, cx))
             })
             .when(self.show_add_dialog, |el| {
                 el.child(self.render_add_account_dialog(p, cx))
