@@ -322,77 +322,93 @@ impl Drop for SingleInstanceGuard {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ShowWindow,
-    SyncNow,
-    Quit,
+    OpenContextMenu,
+}
+
+/// Computes a taskbar-safe logical (x, y) origin for a compact popup menu right above the cursor.
+pub fn popup_origin_near_cursor(width_logical: f32, height_logical: f32, scale_factor: f32) -> (f32, f32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+            SystemParametersInfoW,
+        };
+        let scale = scale_factor.max(1.0);
+        let mut pt = POINT::default();
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work as *mut RECT as *mut _),
+                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+            );
+        }
+        let cx = pt.x as f32 / scale;
+        let cy = pt.y as f32 / scale;
+        let wl = work.left as f32 / scale;
+        let wt = work.top as f32 / scale;
+        let wr = work.right as f32 / scale;
+        let wb = work.bottom as f32 / scale;
+
+        let x = (cx - width_logical * 0.5).clamp(wl + 8.0, (wr - width_logical - 8.0).max(wl + 8.0));
+        let y = (cy - height_logical - 10.0).clamp(wt + 8.0, (wb - height_logical - 8.0).max(wt + 8.0));
+        return (x, y);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (width_logical, height_logical, scale_factor);
+        (100.0, 100.0)
+    }
 }
 
 #[cfg(windows)]
 pub struct SystemTrayHandle {
     _tray: tray_icon::TrayIcon,
-    show_id: tray_icon::menu::MenuId,
-    sync_id: tray_icon::menu::MenuId,
-    quit_id: tray_icon::menu::MenuId,
 }
 
 #[cfg(windows)]
 impl SystemTrayHandle {
     pub fn create() -> Result<Self> {
-        use tray_icon::menu::{Menu, MenuItem};
         use tray_icon::{Icon, TrayIconBuilder};
-
-        let menu = Menu::new();
-        let show_item = MenuItem::new("打开 iMail / Open", true, None);
-        let sync_item = MenuItem::new("立即同步 / Sync Now", true, None);
-        let quit_item = MenuItem::new("退出 iMail / Quit", true, None);
-
-        let show_id = show_item.id().clone();
-        let sync_id = sync_item.id().clone();
-        let quit_id = quit_item.id().clone();
-
-        menu.append(&show_item)?;
-        menu.append(&sync_item)?;
-        menu.append(&quit_item)?;
 
         let icon = Icon::from_rgba(TRAY_ICON_RGBA.to_vec(), 32, 32)?;
 
+        // No legacy Win32 TrackPopupMenu attached — right-click opens our custom theme-synced GPUI popup!
         let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_tooltip("iMail — 一站式轻量原生邮箱（后台运行中）")
+            .with_tooltip("iMail")
             .with_icon(icon)
             .build()?;
 
-        info!("Windows system tray initialized");
-        Ok(Self {
-            _tray: tray,
-            show_id,
-            sync_id,
-            quit_id,
-        })
+        info!("Windows system tray initialized (custom GPUI popup menu mode)");
+        Ok(Self { _tray: tray })
     }
 
     pub fn poll_action(&self) -> Option<TrayAction> {
-        if let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            if ev.id == self.show_id {
-                return Some(TrayAction::ShowWindow);
-            } else if ev.id == self.sync_id {
-                return Some(TrayAction::SyncNow);
-            } else if ev.id == self.quit_id {
-                return Some(TrayAction::Quit);
-            }
-        }
-        if let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                ev,
+        while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
+            match ev {
                 tray_icon::TrayIconEvent::Click {
                     button: tray_icon::MouseButton::Left,
                     button_state: tray_icon::MouseButtonState::Up,
                     ..
-                } | tray_icon::TrayIconEvent::DoubleClick {
+                }
+                | tray_icon::TrayIconEvent::DoubleClick {
                     button: tray_icon::MouseButton::Left,
                     ..
-                }
-            ) {
-                return Some(TrayAction::ShowWindow);
+                } => return Some(TrayAction::ShowWindow),
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Right,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } => return Some(TrayAction::OpenContextMenu),
+                _ => {}
             }
         }
         None

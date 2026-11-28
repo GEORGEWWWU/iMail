@@ -191,6 +191,144 @@ struct ToastState {
     opacity: f32,
 }
 
+/// Compact, modern, theme-synced GPUI popup menu for the Windows system tray right-click.
+struct TrayMenuPopup {
+    theme_mode: ThemeMode,
+    locale: Locale,
+    main_app: WeakEntity<IMailApp>,
+    main_hwnd: Option<isize>,
+    quit_flag: Arc<AtomicBool>,
+    sync_manager: Arc<SyncManager>,
+}
+
+impl TrayMenuPopup {
+    fn new(
+        theme_mode: ThemeMode,
+        locale: Locale,
+        main_app: WeakEntity<IMailApp>,
+        main_hwnd: Option<isize>,
+        quit_flag: Arc<AtomicBool>,
+        sync_manager: Arc<SyncManager>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Dismiss immediately when clicking anywhere outside the tray menu
+        cx.observe_window_activation(window, |_, window, _| {
+            if !window.is_window_active() {
+                window.remove_window();
+            }
+        })
+        .detach();
+
+        Self {
+            theme_mode,
+            locale,
+            main_app,
+            main_hwnd,
+            quit_flag,
+            sync_manager,
+        }
+    }
+}
+
+impl Render for TrayMenuPopup {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (p, _) = Palette::resolve(self.theme_mode, window.appearance());
+        let zh = self.locale == Locale::ZhCn;
+
+        div()
+            .size_full()
+            .bg(p.bg_surface)
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .id("tray-open")
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .hover(|st| st.bg(p.bg_hover))
+                    .active(|st| st.bg(p.bg_selected))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .cursor_pointer()
+                    .child(lucide_icon(IconName::AppWindow, 14.0, p.text_secondary))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(if zh { "打开" } else { "Open" }),
+                    )
+                    .on_click(cx.listener(|this, _, window, _| {
+                        if let Some(h) = this.main_hwnd {
+                            platform_windows::show_window_by_hwnd(h);
+                        }
+                        window.remove_window();
+                    })),
+            )
+            .child(
+                div()
+                    .id("tray-sync")
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .hover(|st| st.bg(p.bg_hover))
+                    .active(|st| st.bg(p.bg_selected))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .cursor_pointer()
+                    .child(lucide_icon(IconName::RefreshCw, 14.0, p.text_secondary))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text_primary)
+                            .child(if zh { "同步" } else { "Sync" }),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let _ = this.main_app.update(cx, |app, cx| {
+                            app.trigger_sync_all(cx);
+                        });
+                        window.remove_window();
+                    })),
+            )
+            .child(
+                div()
+                    .id("tray-quit")
+                    .mt(px(2.0))
+                    .h(px(32.0))
+                    .px(px(10.0))
+                    .rounded(px(7.0))
+                    .hover(|st| st.bg(p.danger_soft))
+                    .active(|st| st.bg(p.danger_soft))
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .cursor_pointer()
+                    .child(lucide_icon(IconName::Power, 14.0, p.danger))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.danger)
+                            .child(if zh { "退出" } else { "Quit" }),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.quit_flag.store(true, Ordering::Relaxed);
+                        this.sync_manager.shutdown();
+                        window.remove_window();
+                        cx.quit();
+                    })),
+            )
+    }
+}
+
 pub struct IMailApp {
     db: MailDatabase,
     creds: Arc<CredentialStore>,
@@ -198,6 +336,8 @@ pub struct IMailApp {
     rt: tokio::runtime::Handle,
     data_dir: PathBuf,
     hwnd: Option<isize>,
+    scale_factor: f32,
+    tray_menu_window: Option<AnyWindowHandle>,
     minimize_to_tray_flag: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
 
@@ -298,34 +438,27 @@ impl IMailApp {
         })
         .detach();
 
-        // Poll Windows system tray icon clicks & menu actions at low frequency (150ms, ~0% CPU)
+        // Poll Windows system tray clicks at low frequency (120ms, ~0% CPU)
         #[cfg(windows)]
         if let Some(tray_handle) = tray {
             cx.spawn(async move |this, cx| {
                 loop {
-                    cx.background_executor().timer(Duration::from_millis(150)).await;
+                    cx.background_executor().timer(Duration::from_millis(120)).await;
                     while let Some(action) = tray_handle.poll_action() {
                         match action {
                             platform_windows::TrayAction::ShowWindow => {
                                 let _ = this.update(cx, |this, cx| {
+                                    this.close_tray_menu_if_open(cx);
                                     if let Some(h) = this.hwnd {
                                         platform_windows::show_window_by_hwnd(h);
                                     }
                                     cx.notify();
                                 });
                             }
-                            platform_windows::TrayAction::SyncNow => {
+                            platform_windows::TrayAction::OpenContextMenu => {
                                 let _ = this.update(cx, |this, cx| {
-                                    this.trigger_sync_all(cx);
+                                    this.open_tray_context_menu(cx);
                                 });
-                            }
-                            platform_windows::TrayAction::Quit => {
-                                let _ = this.update(cx, |this, cx| {
-                                    this.quit_flag.store(true, Ordering::Relaxed);
-                                    this.sync_manager.shutdown();
-                                    cx.quit();
-                                });
-                                return;
                             }
                         }
                     }
@@ -396,6 +529,8 @@ impl IMailApp {
             rt,
             data_dir,
             hwnd,
+            scale_factor: window.scale_factor(),
+            tray_menu_window: None,
             minimize_to_tray_flag,
             quit_flag,
             settings,
@@ -437,6 +572,70 @@ impl IMailApp {
 
         app.reload_all();
         app
+    }
+
+    fn close_tray_menu_if_open(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.tray_menu_window.take() {
+            let _ = handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+    }
+
+    fn open_tray_context_menu(&mut self, cx: &mut Context<Self>) {
+        self.close_tray_menu_if_open(cx);
+
+        let menu_w = 136.0_f32;
+        let menu_h = 114.0_f32;
+        let (x, y) = platform_windows::popup_origin_near_cursor(menu_w, menu_h, self.scale_factor);
+        let bounds = Bounds::new(point(px(x), px(y)), size(px(menu_w), px(menu_h)));
+
+        let theme_mode = self.settings.theme;
+        let locale = self.settings.locale;
+        let main_app = cx.entity().downgrade();
+        let main_hwnd = self.hwnd;
+        let quit_flag = self.quit_flag.clone();
+        let sync_manager = self.sync_manager.clone();
+
+        if let Ok(handle) = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                kind: WindowKind::PopUp,
+                is_resizable: false,
+                is_minimizable: false,
+                is_movable: false,
+                focus: true,
+                show: true,
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                // Ensure popup gets OS focus immediately so clicking outside triggers deactivation & dismiss
+                if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                    if let raw_window_handle::RawWindowHandle::Win32(h) = raw.as_raw() {
+                        platform_windows::show_window_by_hwnd(h.hwnd.get());
+                    }
+                }
+                cx.new(|cx| {
+                    TrayMenuPopup::new(
+                        theme_mode,
+                        locale,
+                        main_app,
+                        main_hwnd,
+                        quit_flag,
+                        sync_manager,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        ) {
+            self.tray_menu_window = Some(handle.into());
+        }
     }
 
     fn trigger_sync_all(&mut self, cx: &mut Context<Self>) {
@@ -3672,6 +3871,7 @@ impl IMailApp {
 
 impl Render for IMailApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scale_factor = window.scale_factor();
         let (p, is_dark) = Palette::resolve(self.settings.theme, window.appearance());
         let vp_width: f32 = window.viewport_size().width.into();
         let compact = vp_width < 1080.0;
