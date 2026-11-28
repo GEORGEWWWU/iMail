@@ -99,7 +99,7 @@ async fn connect_imap_tls(
             Duration::from_secs(5),
             session.id([
                 ("name", Some("iMail")),
-                ("version", Some("0.1.0")),
+                ("version", Some("1.0.0")),
                 ("vendor", Some("iMail")),
             ]),
         )

@@ -29,6 +29,7 @@ struct SmoothScroll {
     scrollbar_opacity: f32,
     top_btn_opacity: f32,
     last_scroll_at: Option<Instant>,
+    last_step_at: Option<Instant>,
     ticker_running: bool,
 }
 
@@ -41,6 +42,7 @@ impl SmoothScroll {
             scrollbar_opacity: 0.0,
             top_btn_opacity: 0.0,
             last_scroll_at: None,
+            last_step_at: None,
             ticker_running: false,
         }
     }
@@ -49,6 +51,7 @@ impl SmoothScroll {
         self.target_y = 0.0;
         self.current_y = 0.0;
         self.top_btn_opacity = 0.0;
+        self.last_step_at = None;
         self.handle.set_offset(point(px(0.0), px(0.0)));
     }
 
@@ -59,6 +62,7 @@ impl SmoothScroll {
         self.scrollbar_opacity = 1.0;
         if !self.ticker_running {
             self.ticker_running = true;
+            self.last_step_at = Some(Instant::now());
             true
         } else {
             false
@@ -75,8 +79,9 @@ impl SmoothScroll {
         h.max(1.0)
     }
 
-    /// Accumulates a wheel delta into the damped target offset. Returns true if a ticker should be spawned.
-    fn push_wheel(&mut self, delta_y: f32) -> bool {
+    /// Accumulates a wheel delta into the damped target offset (or applies precision touchpad deltas directly).
+    /// Returns true if a ticker should be spawned.
+    fn push_wheel(&mut self, delta_y: f32, precise: bool) -> bool {
         let max_y = self.max_scroll_y();
         if max_y <= 0.5 {
             return false;
@@ -86,20 +91,35 @@ impl SmoothScroll {
             self.current_y = cur.clamp(-max_y, 0.0);
             self.target_y = self.current_y;
         }
-        self.target_y = (self.target_y + delta_y).clamp(-max_y, 0.0);
+        if precise {
+            // Precision touchpad / trackpad already provides smooth per-frame pixel deltas
+            self.current_y = (self.current_y + delta_y).clamp(-max_y, 0.0);
+            self.target_y = self.current_y;
+            self.handle.set_offset(point(px(0.0), px(self.current_y)));
+        } else {
+            self.target_y = (self.target_y + delta_y).clamp(-max_y, 0.0);
+        }
         self.last_scroll_at = Some(Instant::now());
         self.scrollbar_opacity = 1.0;
 
         if !self.ticker_running {
             self.ticker_running = true;
+            self.last_step_at = Some(Instant::now());
             true
         } else {
             false
         }
     }
 
-    /// Advances damped physics, scrollbar fade, and scroll-to-top button fade by 1 frame (~16ms).
+    /// Advances frame-rate-independent damped physics, scrollbar fade, and scroll-to-top button fade.
     fn step(&mut self) -> bool {
+        let dt = self
+            .last_step_at
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(1.0 / 60.0)
+            .clamp(0.001, 0.05);
+        self.last_step_at = Some(Instant::now());
+
         let max_y = self.max_scroll_y();
         self.target_y = self.target_y.clamp(-max_y, 0.0);
 
@@ -107,7 +127,8 @@ impl SmoothScroll {
         if diff.abs() < 0.35 {
             self.current_y = self.target_y;
         } else {
-            self.current_y += diff * 0.22;
+            let alpha = 1.0 - (-18.0 * dt).exp();
+            self.current_y = (self.current_y + diff * alpha).clamp(-max_y, 0.0);
         }
         self.handle.set_offset(point(px(0.0), px(self.current_y)));
 
@@ -117,7 +138,8 @@ impl SmoothScroll {
         if btn_diff.abs() < 0.02 {
             self.top_btn_opacity = want_top_btn;
         } else {
-            self.top_btn_opacity += btn_diff * 0.24;
+            let btn_alpha = 1.0 - (-16.0 * dt).exp();
+            self.top_btn_opacity += btn_diff * btn_alpha;
         }
         let btn_settled = (want_top_btn - self.top_btn_opacity).abs() < 0.02;
 
@@ -136,6 +158,7 @@ impl SmoothScroll {
 
         if settled && btn_settled && self.scrollbar_opacity <= 0.01 {
             self.scrollbar_opacity = 0.0;
+            self.last_step_at = None;
             self.ticker_running = false;
             false
         } else {
@@ -822,7 +845,7 @@ impl IMailApp {
     fn spawn_scroll_ticker(&mut self, is_list: bool, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(16)).await;
+                cx.background_executor().timer(Duration::from_millis(12)).await;
                 let keep_going = this
                     .update(cx, |this, cx| {
                         let active = if is_list {
@@ -1730,27 +1753,33 @@ impl IMailApp {
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
-                        if dy.abs() > 0.01 {
-                            cx.stop_propagation();
-                            if this.list_scroll.push_wheel(dy) {
-                                this.spawn_scroll_ticker(true, cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
                     .child(
                         div()
                             .id("mail-list-scroll")
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.list_scroll.handle)
-                            .px(px(8.0))
-                            .pb(px(10.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
+                            .child(
+                                // Inner full-bleed scroll interceptor: fires BEFORE #mail-list-scroll's built-in
+                                // GPUI scroll jump in Bubble phase, stopping propagation so ONLY SmoothScroll drives offset.
+                                div()
+                                    .w_full()
+                                    .min_h_full()
+                                    .px(px(8.0))
+                                    .pb(px(10.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                        let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
+                                        if dy.abs() > 0.01 {
+                                            cx.stop_propagation();
+                                            if this.list_scroll.push_wheel(dy, ev.delta.precise()) {
+                                                this.spawn_scroll_ticker(true, cx);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
                             .when(self.messages.is_empty(), |el| {
                                 el.child(
                                     div()
@@ -1897,6 +1926,7 @@ impl IMailApp {
                                             ),
                                     )
                             })),
+                            ),
                     )
                     .when_some(list_scrollbar, |el, bar| el.child(bar))
                     // Smooth fade-in / fade-out scroll-to-top triangle button pinned to bottom-right of inbox list
@@ -2443,31 +2473,37 @@ impl IMailApp {
                             cx.notify();
                         }),
                     )
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
-                        if dy.abs() > 0.01 {
-                            cx.stop_propagation();
-                            if this.reader_context_menu.is_some() {
-                                this.reader_context_menu = None;
-                            }
-                            if this.reader_scroll.push_wheel(dy) {
-                                this.spawn_scroll_ticker(false, cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
                     .child(
                         div()
                             .id("reader-scroll")
                             .size_full()
                             .overflow_y_scroll()
                             .track_scroll(&self.reader_scroll.handle)
-                            .px(px(28.0))
-                            .pt(px(12.0))
-                            .pb(px(28.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.0))
+                            .child(
+                                // Inner full-bleed scroll interceptor: fires BEFORE #reader-scroll's built-in
+                                // GPUI scroll jump in Bubble phase, stopping propagation so ONLY SmoothScroll drives offset.
+                                div()
+                                    .w_full()
+                                    .min_h_full()
+                                    .px(px(28.0))
+                                    .pt(px(12.0))
+                                    .pb(px(28.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(16.0))
+                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                        let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
+                                        if dy.abs() > 0.01 {
+                                            cx.stop_propagation();
+                                            if this.reader_context_menu.is_some() {
+                                                this.reader_context_menu = None;
+                                            }
+                                            if this.reader_scroll.push_wheel(dy, ev.delta.precise()) {
+                                                this.spawn_scroll_ticker(false, cx);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
                             .child(
                                 div()
                                     .cursor_text()
@@ -2955,6 +2991,7 @@ impl IMailApp {
                                         ),
                                 )
                             }),
+                            ),
                     )
                     .when_some(reader_scrollbar, |el, bar| el.child(bar)),
             )
