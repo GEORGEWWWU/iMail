@@ -177,6 +177,12 @@ impl SmoothScroll {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmModalKind {
+    ClearMailCache,
+    ResetToDefaults,
+}
+
 #[derive(Clone)]
 struct ToastState {
     ok: bool,
@@ -235,6 +241,10 @@ pub struct IMailApp {
     oauth_client_input: Entity<InputState>,
     dialog_status: Option<(bool, String)>,
     testing_connection: bool,
+
+    // Confirmation modal for sensitive / high-risk actions (with double-confirm checkbox)
+    confirm_modal: Option<ConfirmModalKind>,
+    confirm_checked: bool,
 
     toast: Option<ToastState>,
     toast_epoch: usize,
@@ -419,6 +429,8 @@ impl IMailApp {
             oauth_client_input,
             dialog_status: None,
             testing_connection: false,
+            confirm_modal: None,
+            confirm_checked: false,
             toast: None,
             toast_epoch: 0,
         };
@@ -2793,26 +2805,362 @@ impl IMailApp {
                                             )
                                             .child(
                                                 div()
-                                                    .id("btn-clear-cache")
+                                                    .id("btn-clear-mail-cache")
+                                                    .px(px(12.0))
+                                                    .py(px(7.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(p.bg_field)
+                                                    .hover(|st| st.bg(p.bg_hover))
+                                                    .active(|st| st.bg(p.bg_selected))
+                                                    .text_color(p.text_primary)
+                                                    .text_size(px(12.0))
+                                                    .cursor_pointer()
+                                                    .child(s.clear_mail_cache)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.confirm_modal = Some(ConfirmModalKind::ClearMailCache);
+                                                        this.confirm_checked = false;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("btn-reset-defaults")
                                                     .px(px(12.0))
                                                     .py(px(7.0))
                                                     .rounded(px(7.0))
                                                     .bg(p.danger_soft)
+                                                    .hover(|st| st.bg(p.danger_soft))
                                                     .text_color(p.danger)
                                                     .text_size(px(12.0))
+                                                    .font_weight(FontWeight::MEDIUM)
                                                     .cursor_pointer()
-                                                    .child(s.clear_cache)
+                                                    .child(s.reset_defaults)
                                                     .on_click(cx.listener(|this, _, _, cx| {
-                                                        let _ = this.db.clear_all_data();
-                                                        this.selected_message_id = None;
-                                                        this.selected_detail = None;
-                                                        this.page = 0;
-                                                        this.reload_all();
-                                                        this.show_toast(true, "已清空本地所有缓存数据", cx);
+                                                        this.confirm_modal = Some(ConfirmModalKind::ResetToDefaults);
+                                                        this.confirm_checked = false;
                                                         cx.notify();
                                                     })),
                                             ),
                                     ),
+                            ),
+                    ),
+            )
+    }
+
+    /// High-risk & cache-clear confirmation modal with mandatory double-confirmation checkbox for factory reset.
+    fn render_confirm_modal(
+        &self,
+        kind: ConfirmModalKind,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let zh = self.settings.locale == Locale::ZhCn;
+        let is_reset = kind == ConfirmModalKind::ResetToDefaults;
+        let can_execute = !is_reset || self.confirm_checked;
+
+        let title = match (kind, zh) {
+            (ConfirmModalKind::ClearMailCache, true) => "清理本地邮件缓存",
+            (ConfirmModalKind::ClearMailCache, false) => "Clear Local Mail Cache",
+            (ConfirmModalKind::ResetToDefaults, true) => "恢复默认设置（高危操作）",
+            (ConfirmModalKind::ResetToDefaults, false) => "Reset to Defaults (High Risk)",
+        };
+
+        let intro = match (kind, zh) {
+            (ConfirmModalKind::ClearMailCache, true) => {
+                "此操作仅清理本地缓存的邮件正文、附件记录与搜索索引，不会删除你已配置好的任何邮箱账号。"
+            }
+            (ConfirmModalKind::ClearMailCache, false) => {
+                "This only clears locally cached email bodies, attachments metadata, and search index. Your configured accounts stay untouched."
+            }
+            (ConfirmModalKind::ResetToDefaults, true) => {
+                "此操作会将 iMail 彻底重置回首次安装状态，并清空本机保存的所有账号与数据，执行后不可撤销："
+            }
+            (ConfirmModalKind::ResetToDefaults, false) => {
+                "This resets iMail to factory defaults and permanently wipes all local accounts and data. This action cannot be undone:"
+            }
+        };
+
+        let bullets: Vec<&'static str> = match (kind, zh) {
+            (ConfirmModalKind::ClearMailCache, true) => vec![
+                "保留所有已添加的邮箱账号、服务器配置与加密凭据",
+                "保留当前外观主题、语言、侧边栏与开机自启等全部设置",
+                "清空本地邮件缓存并重置同步游标，下次同步将重新拉取最新邮件",
+            ],
+            (ConfirmModalKind::ClearMailCache, false) => vec![
+                "Keeps all connected accounts, server settings, and encrypted credentials",
+                "Keeps theme, language, sidebar, and startup preferences",
+                "Clears local cached messages and re-syncs fresh mail on next sync",
+            ],
+            (ConfirmModalKind::ResetToDefaults, true) => vec![
+                "删除全部已配置的邮箱账号，并清除本机 Windows 凭据管理器 / DPAPI 中的授权码与令牌",
+                "清空本地数据库中的所有邮件与全文搜索索引",
+                "将外观、语言、侧栏折叠与后台托盘等设置全部恢复为初始默认值",
+                "云端邮箱服务器上的原始邮件不受影响，但需要重新添加邮箱账号",
+            ],
+            (ConfirmModalKind::ResetToDefaults, false) => vec![
+                "Deletes all configured accounts and removes saved auth codes / tokens",
+                "Wipes all locally cached messages and search indexes",
+                "Restores theme, language, sidebar, and system preferences to defaults",
+                "Emails on your mail server remain safe, but accounts must be re-added",
+            ],
+        };
+
+        let confirm_checkbox_label = if zh {
+            "我已清楚了解上述后果，确认清空所有已配置邮箱账号并恢复默认设置"
+        } else {
+            "I understand the consequences and want to wipe all accounts and reset to defaults"
+        };
+
+        let confirm_btn_label = match (kind, zh) {
+            (ConfirmModalKind::ClearMailCache, true) => "确认清理缓存",
+            (ConfirmModalKind::ClearMailCache, false) => "Clear Cache",
+            (ConfirmModalKind::ResetToDefaults, true) => "确认恢复默认",
+            (ConfirmModalKind::ResetToDefaults, false) => "Reset Everything",
+        };
+
+        div()
+            .id("confirm-modal-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(40.0))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(p.bg_modal_scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(20.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("confirm-modal-card")
+                    .occlude()
+                    .w_full()
+                    .max_w(px(460.0))
+                    .p(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(p.bg_surface)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .child(
+                                        div()
+                                            .size(px(28.0))
+                                            .rounded(px(8.0))
+                                            .bg(if is_reset { p.danger_soft } else { p.bg_subtle })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(lucide_icon(
+                                                if is_reset {
+                                                    IconName::TriangleAlert
+                                                } else {
+                                                    IconName::Database
+                                                },
+                                                15.0,
+                                                if is_reset { p.danger } else { p.text_secondary },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(15.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if is_reset { p.danger } else { p.text_primary })
+                                            .child(title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-modal-close")
+                                    .size(px(26.0))
+                                    .rounded(px(7.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(p.bg_hover))
+                                    .child(lucide_icon(IconName::X, 14.0, p.text_secondary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_modal = None;
+                                        this.confirm_checked = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.0))
+                            .line_height(px(20.0))
+                            .text_color(p.text_primary)
+                            .child(intro),
+                    )
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(9.0))
+                            .bg(if is_reset { p.danger_soft } else { p.bg_subtle })
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .children(bullets.into_iter().map(|line| {
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(if is_reset { p.text_primary } else { p.text_secondary })
+                                    .child(format!("· {line}"))
+                            })),
+                    )
+                    // Mandatory double-confirmation checkbox for factory reset
+                    .when(is_reset, |el| {
+                        let checked = self.confirm_checked;
+                        el.child(
+                            div()
+                                .id("confirm-reset-checkbox")
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .rounded(px(8.0))
+                                .bg(p.bg_field)
+                                .hover(|st| st.bg(p.bg_hover))
+                                .flex()
+                                .items_start()
+                                .gap(px(9.0))
+                                .cursor_pointer()
+                                .child(
+                                    div()
+                                        .mt(px(1.5))
+                                        .size(px(16.0))
+                                        .rounded(px(4.0))
+                                        .flex_shrink_0()
+                                        .bg(if checked { p.danger } else { p.bg_selected })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .when(checked, |c| {
+                                            c.child(lucide_icon(IconName::Check, 11.0, rgb(0xFFFFFF)))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(p.text_primary)
+                                        .child(confirm_checkbox_label),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.confirm_checked = !this.confirm_checked;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("confirm-modal-cancel")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .hover(|st| st.bg(p.bg_hover))
+                                    .active(|st| st.bg(p.bg_selected))
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_secondary)
+                                    .cursor_pointer()
+                                    .child(if zh { "取消" } else { "Cancel" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.confirm_modal = None;
+                                        this.confirm_checked = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("confirm-modal-exec")
+                                    .px(px(14.0))
+                                    .py(px(7.0))
+                                    .rounded(px(7.0))
+                                    .bg(if !can_execute {
+                                        p.bg_field
+                                    } else if is_reset {
+                                        p.danger
+                                    } else {
+                                        p.accent_green
+                                    })
+                                    .text_color(if can_execute {
+                                        rgb(0xFFFFFF)
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(can_execute, |b| b.cursor_pointer())
+                                    .child(confirm_btn_label)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if is_reset && !this.confirm_checked {
+                                            return;
+                                        }
+                                        match kind {
+                                            ConfirmModalKind::ClearMailCache => {
+                                                let _ = this.db.clear_mail_cache();
+                                                this.selected_message_id = None;
+                                                this.selected_detail = None;
+                                                this.page = 0;
+                                                this.list_scroll.reset_to_top();
+                                                this.confirm_modal = None;
+                                                this.confirm_checked = false;
+                                                this.reload_all();
+                                                this.show_toast(true, "已清理本地邮件缓存，已配置账号完好保留", cx);
+                                            }
+                                            ConfirmModalKind::ResetToDefaults => {
+                                                for acc in &this.accounts {
+                                                    let _ = this.creds.delete(&acc.credential_ref);
+                                                }
+                                                let _ = this.db.reset_to_defaults();
+                                                this.settings = AppSettings::default();
+                                                this.settings.auto_start_enabled =
+                                                    platform_windows::is_auto_start_enabled();
+                                                this.minimize_to_tray_flag.store(
+                                                    this.settings.minimize_to_tray_on_close,
+                                                    Ordering::Relaxed,
+                                                );
+                                                this.sidebar_collapsed = this.settings.sidebar_collapsed;
+                                                sync_component_theme(this.settings.theme, window, cx);
+                                                this.selected_message_id = None;
+                                                this.selected_detail = None;
+                                                this.page = 0;
+                                                this.list_scroll.reset_to_top();
+                                                this.confirm_modal = None;
+                                                this.confirm_checked = false;
+                                                this.reload_all();
+                                                this.show_toast(true, "已恢复默认设置并清空所有本地数据", cx);
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                     ),
             )
@@ -3487,6 +3835,9 @@ impl Render for IMailApp {
             })
             .when(self.show_add_dialog, |el| {
                 el.child(self.render_add_account_dialog(p, cx))
+            })
+            .when_some(self.confirm_modal, |el, kind| {
+                el.child(self.render_confirm_modal(kind, p, cx))
             })
     }
 }

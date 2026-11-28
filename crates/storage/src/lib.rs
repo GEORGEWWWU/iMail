@@ -641,9 +641,28 @@ impl MailDatabase {
         Ok((inbox as usize, unread as usize, starred as usize, all as usize))
     }
 
-    pub fn clear_all_data(&self) -> Result<()> {
+    /// Clears ONLY cached emails, attachments, and resets mailbox sync cursors.
+    /// Preserves all configured accounts, credentials, and app settings!
+    pub fn clear_mail_cache(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        conn.execute_batch("DELETE FROM attachments; DELETE FROM messages; DELETE FROM mailboxes; DELETE FROM accounts;")?;
+        conn.execute_batch(
+            "DELETE FROM attachments;
+             DELETE FROM messages;
+             UPDATE mailboxes SET last_uid = 0;",
+        )?;
+        Ok(())
+    }
+
+    /// Factory reset: deletes ALL accounts, mailboxes, messages, attachments, and saved settings.
+    pub fn reset_to_defaults(&self) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
+            "DELETE FROM attachments;
+             DELETE FROM messages;
+             DELETE FROM mailboxes;
+             DELETE FROM accounts;
+             DELETE FROM settings;",
+        )?;
         Ok(())
     }
 }
@@ -752,6 +771,15 @@ mod tests {
         let loaded = db.get_message_detail("t-msg-1").unwrap().unwrap();
         assert!(loaded.summary.is_read);
         assert_eq!(loaded.attachments.len(), 1);
+
+        // Verify clear_mail_cache keeps accounts intact!
+        db.clear_mail_cache().unwrap();
+        assert_eq!(db.list_accounts().unwrap().len(), 1);
+        assert_eq!(db.counts_overview().unwrap().3, 0);
+
+        // Verify reset_to_defaults clears everything
+        db.reset_to_defaults().unwrap();
+        assert!(db.list_accounts().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
