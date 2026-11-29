@@ -370,6 +370,18 @@ impl MailDatabase {
         Ok(())
     }
 
+    /// Returns the set of locally cached UIDs for a mailbox (used by Microsoft Graph incremental sync).
+    pub fn existing_uids_for_mailbox(&self, mailbox_id: &str) -> Result<std::collections::HashSet<u32>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT uid FROM messages WHERE mailbox_id = ?1")?;
+        let rows = stmt.query_map(params![mailbox_id], |row| row.get::<_, u32>(0))?;
+        let mut out = std::collections::HashSet::new();
+        for r in rows {
+            out.insert(r?);
+        }
+        Ok(out)
+    }
+
     /// Inserts a newly fetched message, or updates body/snippet if already present.
     /// IMPORTANT: Never overwrites local `is_read`, `is_starred`, or `is_archived` on conflict,
     /// so local user read/unread actions are preserved across all future syncs!

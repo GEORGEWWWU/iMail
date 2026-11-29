@@ -5216,12 +5216,32 @@ impl IMailApp {
                                                     }
                                                 };
 
-                                                let Some(email) = tok.account_email.clone().filter(|e| !e.is_empty()) else {
+                                                let (mut resolved_email, mut resolved_name) =
+                                                    (tok.account_email.clone(), tok.account_name.clone());
+                                                if resolved_email.is_none() {
+                                                    let token_for_me = tok.access_token.clone();
+                                                    if let Ok(Ok((me_email, me_name))) = rt
+                                                        .spawn(async move {
+                                                            sync_engine::microsoft_graph::fetch_profile_email(
+                                                                &token_for_me,
+                                                            )
+                                                            .await
+                                                        })
+                                                        .await
+                                                    {
+                                                        resolved_email = me_email;
+                                                        if resolved_name.is_none() {
+                                                            resolved_name = me_name;
+                                                        }
+                                                    }
+                                                }
+
+                                                let Some(email) = resolved_email.filter(|e| !e.is_empty()) else {
                                                     let _ = this.update_in(cx, |this, _, cx| {
                                                         this.oauth_authorizing = false;
                                                         this.dialog_status = Some((
                                                             false,
-                                                            "未能从微软登录令牌中读取邮箱地址，请确认已同意邮箱权限后重试".into(),
+                                                            "未能从微软登录响应中读取邮箱地址，请确认已同意邮箱权限后重试".into(),
                                                         ));
                                                         cx.notify();
                                                     });
@@ -5231,21 +5251,16 @@ impl IMailApp {
                                                 let _ = this.update_in(cx, |this, _, cx| {
                                                     this.dialog_status = Some((
                                                         true,
-                                                        format!("已获取 {email}，正在验证 Outlook 加密连接…"),
+                                                        format!("已获取 {email}，正在验证 Outlook 收件箱访问…"),
                                                     ));
                                                     cx.notify();
                                                 });
 
                                                 let server = providers::default_server_config(ProviderKind::Outlook);
-                                                let email_for_test = email.clone();
                                                 let token_for_test = tok.access_token.clone();
-                                                let server_for_test = server.clone();
                                                 let test_res = rt
                                                     .spawn(async move {
-                                                        sync_engine::test_imap_connection(
-                                                            &server_for_test,
-                                                            &email_for_test,
-                                                            AuthKind::OAuth2XOAuth2,
+                                                        sync_engine::microsoft_graph::test_graph_connection(
                                                             &token_for_test,
                                                         )
                                                         .await
@@ -5259,7 +5274,7 @@ impl IMailApp {
                                                         Ok(Err(e)) => {
                                                             this.dialog_status = Some((
                                                                 false,
-                                                                format!("已登录 {email}，但连接 Outlook IMAP 失败: {e}"),
+                                                                format!("已登录 {email}，但验证 Outlook 收件箱失败: {e}"),
                                                             ));
                                                             cx.notify();
                                                             return;
@@ -5306,8 +5321,7 @@ impl IMailApp {
                                                         return;
                                                     }
 
-                                                    let display_name = tok
-                                                        .account_name
+                                                    let display_name = resolved_name
                                                         .filter(|n| !n.is_empty())
                                                         .unwrap_or_else(|| {
                                                             ProviderKind::Outlook

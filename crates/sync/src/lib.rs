@@ -1,4 +1,5 @@
 pub mod image_fetch;
+pub mod microsoft_graph;
 pub mod oauth;
 pub mod proxy;
 
@@ -22,10 +23,10 @@ use tracing::{debug, info, warn};
 type ImapTlsSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>;
 
 #[derive(Debug, thiserror::Error)]
-#[error("IMAP server rejected the credentials")]
-struct AuthenticationRejected;
+#[error("Mail server rejected the credentials")]
+pub(crate) struct AuthenticationRejected;
 
-const INITIAL_SYNC_LIMIT: u32 = 40;
+pub(crate) const INITIAL_SYNC_LIMIT: u32 = 40;
 const MIN_POLL_SECS: u64 = 15;
 const MAX_POLL_SECS: u64 = 300;
 
@@ -62,11 +63,42 @@ fn needs_imap_id(host: &str) -> bool {
     lower.contains("163.com") || lower.contains("126.com") || lower.contains("yeah.net")
 }
 
+async fn force_refresh_secret(
+    account: &Account,
+    creds: &CredentialStore,
+    mut secret: StoredSecret,
+) -> Option<StoredSecret> {
+    if account.auth_kind != AuthKind::OAuth2XOAuth2 {
+        return None;
+    }
+    let effective_cid = secret
+        .oauth_client_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| providers::default_oauth_client_id(account.provider))?;
+    let rt = secret.refresh_token.as_deref().filter(|s| !s.is_empty())?;
+    let refreshed = oauth::refresh_oauth_token(
+        account.provider,
+        effective_cid,
+        secret.oauth_client_secret.as_deref(),
+        rt,
+    )
+    .await
+    .ok()?;
+    secret.secret = refreshed.access_token;
+    if let Some(new_rt) = refreshed.refresh_token {
+        secret.refresh_token = Some(new_rt);
+    }
+    secret.expires_at_ts = refreshed.expires_at_ts;
+    let _ = creds.save(&account.credential_ref, &secret);
+    Some(secret)
+}
+
 async fn resolve_fresh_secret(
     account: &Account,
     creds: &CredentialStore,
 ) -> Result<Option<StoredSecret>> {
-    let Some(mut secret) = creds.load(&account.credential_ref)? else {
+    let Some(secret) = creds.load(&account.credential_ref)? else {
         return Ok(None);
     };
     if account.auth_kind == AuthKind::OAuth2XOAuth2 {
@@ -75,30 +107,8 @@ async fn resolve_fresh_secret(
             .map(|exp| exp <= chrono::Utc::now().timestamp() + 300)
             .unwrap_or(false);
         if needs_refresh {
-            let effective_cid = secret
-                .oauth_client_id
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .or_else(|| providers::default_oauth_client_id(account.provider));
-            if let (Some(rt), Some(cid)) = (
-                secret.refresh_token.as_deref().filter(|s| !s.is_empty()),
-                effective_cid,
-            ) {
-                if let Ok(refreshed) = oauth::refresh_oauth_token(
-                    account.provider,
-                    cid,
-                    secret.oauth_client_secret.as_deref(),
-                    rt,
-                )
-                .await
-                {
-                    secret.secret = refreshed.access_token;
-                    if let Some(new_rt) = refreshed.refresh_token {
-                        secret.refresh_token = Some(new_rt);
-                    }
-                    secret.expires_at_ts = refreshed.expires_at_ts;
-                    let _ = creds.save(&account.credential_ref, &secret);
-                }
+            if let Some(updated) = force_refresh_secret(account, creds, secret.clone()).await {
+                return Ok(Some(updated));
             }
         }
     }
@@ -258,7 +268,7 @@ pub struct NewMailNotice {
     pub avatar_path: Option<std::path::PathBuf>,
 }
 
-fn cache_sender_avatar(
+pub(crate) fn cache_sender_avatar(
     db: &MailDatabase,
     from_addr: &str,
     avatar_bytes: Option<(String, Vec<u8>)>,
@@ -543,21 +553,27 @@ where
 }
 
 fn login_error(error: async_imap::error::Error, command: &str) -> anyhow::Error {
-    if let async_imap::error::Error::No(reason) = error {
-        let reason = reason.to_ascii_lowercase();
-        if [
-            "authenticationfailed",
-            "invalid credentials",
-            "invalid password",
-            "invalid authorization code",
-        ]
-        .iter()
-        .any(|marker| reason.contains(marker))
-        {
-            return AuthenticationRejected.into();
+    match error {
+        async_imap::error::Error::No(reason) => {
+            let lower = reason.to_ascii_lowercase();
+            if [
+                "authenticationfailed",
+                "invalid credentials",
+                "invalid password",
+                "invalid authorization code",
+            ]
+            .iter()
+            .any(|marker| lower.contains(marker))
+            {
+                return AuthenticationRejected.into();
+            }
+            anyhow::anyhow!("{command} failed: {}", reason.trim())
         }
+        async_imap::error::Error::Bad(reason) => {
+            anyhow::anyhow!("{command} bad response: {}", reason.trim())
+        }
+        other => anyhow::anyhow!("{command} failed: {other}"),
     }
-    anyhow::anyhow!("{command} failed")
 }
 
 fn classify_sync_error(err: &anyhow::Error) -> SyncState {
@@ -588,6 +604,21 @@ pub async fn sync_account_inbox(
     };
 
     db.update_account_sync_state(&account.id, &SyncState::Syncing)?;
+
+    if account.provider == ProviderKind::Outlook && account.auth_kind == AuthKind::OAuth2XOAuth2 {
+        let res = sync_outlook_graph_with_refresh(account, db, creds, secret).await;
+        match res {
+            Ok(ok) => {
+                db.update_account_sync_state(&account.id, &SyncState::ConnectedIdle)?;
+                return Ok(ok);
+            }
+            Err(e) => {
+                let st = classify_sync_error(&e);
+                let _ = db.update_account_sync_state(&account.id, &st);
+                return Err(e);
+            }
+        }
+    }
 
     let mut session =
         match connect_imap_tls(&account.server, &account.email, account.auth_kind, &secret).await {
@@ -885,6 +916,88 @@ impl SyncManager {
         let event_tx = self.event_tx.clone();
         let poll_interval = self.poll_interval_secs.clone();
 
+        if account.provider == ProviderKind::Outlook && account.auth_kind == AuthKind::OAuth2XOAuth2 {
+            rt.spawn(async move {
+                let mut state = SyncState::Syncing;
+                let mut pending_manual = None;
+                let mut failures = 0u32;
+
+                loop {
+                    let attempt = tokio::select! {
+                        biased;
+                        _ = wait_for_stop(&mut stop_rx) => break,
+                        result = async {
+                            let secret = resolve_fresh_secret(&account, &creds).await?
+                                .ok_or(AuthenticationRejected)?;
+                            sync_outlook_graph_with_refresh(&account, &db, &creds, secret).await
+                        } => result,
+                    };
+
+                    let next_state = match &attempt {
+                        Ok(_) => {
+                            failures = 0;
+                            SyncState::ConnectedIdle
+                        }
+                        Err(err) => {
+                            failures = failures.saturating_add(1);
+                            warn!(account_id = %account.id, error = %err, "Outlook Graph INBOX check failed");
+                            let classified = classify_sync_error(err);
+                            if classified != SyncState::AuthExpired
+                                && failures == 1
+                                && state == SyncState::ConnectedIdle
+                            {
+                                SyncState::Syncing
+                            } else {
+                                classified
+                            }
+                        }
+                    };
+                    let changed = state != next_state;
+                    state = next_state;
+                    let _ = db.update_account_sync_state(&account.id, &state);
+                    if changed || !matches!(&attempt, Ok((0, _))) {
+                        let _ = event_tx.send(SyncEvent::AccountUpdated(account.id.clone()));
+                    }
+                    let success = attempt.is_ok();
+                    if let Ok((_, notices)) = attempt {
+                        if !notices.is_empty() {
+                            let _ = event_tx.send(SyncEvent::NewMessages(notices));
+                        }
+                    }
+                    if success || failures >= 2 || state == SyncState::AuthExpired {
+                        if let Some(request_id) = pending_manual.take() {
+                            let _ = event_tx.send(SyncEvent::ManualSyncCompleted {
+                                account_id: account.id.clone(),
+                                request_id,
+                                success,
+                            });
+                        }
+                    }
+
+                    let wait_secs = if success {
+                        poll_interval.load(Ordering::Relaxed)
+                    } else if state == SyncState::AuthExpired {
+                        60
+                    } else {
+                        (1u64 << failures.saturating_sub(1).min(6)).min(60)
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_stop(&mut stop_rx) => break,
+                        wake = wait_for_wake(&mut wake_rx) => {
+                            if let WakeRequest::Manual(request_id) = wake {
+                                pending_manual = Some(request_id);
+                                failures = 0;
+                            }
+                        }
+                        _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    }
+                }
+                info!(account_id = %account.id, "Outlook Graph sync stopped");
+            });
+            return;
+        }
+
         rt.spawn(async move {
             let mut connection = None;
             let mut state = SyncState::Syncing;
@@ -1042,6 +1155,25 @@ impl SyncManager {
 impl Default for SyncManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+async fn sync_outlook_graph_with_refresh(
+    account: &Account,
+    db: &MailDatabase,
+    creds: &CredentialStore,
+    secret: StoredSecret,
+) -> Result<(usize, Vec<NewMailNotice>)> {
+    match microsoft_graph::sync_graph_inbox(account, &secret.secret, db).await {
+        Ok(res) => Ok(res),
+        Err(err) if err.is::<AuthenticationRejected>() => {
+            if let Some(refreshed) = force_refresh_secret(account, creds, secret).await {
+                microsoft_graph::sync_graph_inbox(account, &refreshed.secret, db).await
+            } else {
+                Err(err)
+            }
+        }
+        Err(err) => Err(err),
     }
 }
 

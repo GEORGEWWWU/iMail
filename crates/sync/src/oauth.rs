@@ -258,6 +258,37 @@ async fn wait_for_loopback_code(
     }
 }
 
+pub(crate) async fn connect_tls_with_retry(
+    host: &str,
+    port: u16,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let connector = build_tls_connector()?;
+    let server_name = ServerName::try_from(host.to_string())
+        .map_err(|_| anyhow::anyhow!("Invalid TLS hostname: {host}"))?;
+    let mut last_err = None;
+    for attempt in 0..3u32 {
+        match proxy::connect_tcp(host, port).await {
+            Ok(tcp) => {
+                match tokio::time::timeout(
+                    Duration::from_secs(15),
+                    connector.connect(server_name.clone(), tcp),
+                )
+                .await
+                {
+                    Ok(Ok(stream)) => return Ok(stream),
+                    Ok(Err(e)) => last_err = Some(anyhow::Error::from(e)),
+                    Err(_) => last_err = Some(anyhow::anyhow!("HTTPS TLS 握手超时")),
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+        if attempt < 2 {
+            tokio::time::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 700 })).await;
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("HTTPS 连接失败")))
+}
+
 async fn post_token_form(endpoint: &str, form: &[(&str, String)]) -> Result<OAuthTokenResult> {
     let parsed = url::Url::parse(endpoint)?;
     let host = parsed
@@ -274,40 +305,7 @@ async fn post_token_form(endpoint: &str, form: &[(&str, String)]) -> Result<OAut
         .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
         .finish();
 
-    let connector = build_tls_connector()?;
-    let server_name = ServerName::try_from(host.clone())
-        .map_err(|_| anyhow::anyhow!("Invalid token hostname: {host}"))?;
-    let mut tls = {
-        let mut last_err = None;
-        let mut connected = None;
-        for attempt in 0..3u32 {
-            match proxy::connect_tcp(&host, port).await {
-                Ok(tcp) => {
-                    match tokio::time::timeout(
-                        Duration::from_secs(15),
-                        connector.connect(server_name.clone(), tcp),
-                    )
-                    .await
-                    {
-                        Ok(Ok(stream)) => {
-                            connected = Some(stream);
-                            break;
-                        }
-                        Ok(Err(e)) => last_err = Some(anyhow::Error::from(e)),
-                        Err(_) => last_err = Some(anyhow::anyhow!("OAuth 令牌端点 TLS 握手超时")),
-                    }
-                }
-                Err(e) => last_err = Some(e),
-            }
-            if attempt < 2 {
-                tokio::time::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 700 })).await;
-            }
-        }
-        match connected {
-            Some(stream) => stream,
-            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("OAuth 令牌端点连接失败"))),
-        }
-    };
+    let mut tls = connect_tls_with_retry(&host, port).await?;
 
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
@@ -407,7 +405,7 @@ pub fn extract_identity_from_jwt(jwt: &str) -> (Option<String>, Option<String>) 
 /// Reads a full HTTP/1.1 response over TLS while cleanly tolerating peers/proxies
 /// (such as Microsoft Entra ID / Azure Front Door with `Connection: close`) that drop
 /// the TCP connection after sending the body without emitting a TLS `close_notify` alert.
-async fn read_http_response_tolerant<S>(stream: &mut S) -> Result<Vec<u8>>
+pub(crate) async fn read_http_response_tolerant<S>(stream: &mut S) -> Result<Vec<u8>>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
@@ -497,7 +495,7 @@ fn chunked_body_complete(input: &[u8]) -> bool {
     false
 }
 
-fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {
+pub(crate) fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = input;
     while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {

@@ -106,16 +106,16 @@ pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
         },
         ProviderKind::Outlook => ProviderTemplate {
             kind,
-            imap_host: "outlook.office365.com",
-            imap_port: 993,
-            // Microsoft permanently retired Basic Auth & App Passwords for personal Outlook.com IMAP on 2024-09-16.
+            imap_host: "graph.microsoft.com",
+            imap_port: 443,
+            // Personal Outlook.com and M365 accounts sync natively over Microsoft Graph API + OAuth 2.0 PKCE.
             auth_kind: AuthKind::OAuth2XOAuth2,
             supported_auth_kinds: AUTH_OAUTH_ONLY,
             default_email_suffix: Some("@outlook.com"),
             email_placeholder_zh: "通过 Microsoft 账户登录自动获取",
             email_placeholder_en: "Detected automatically via Microsoft sign-in",
-            help_zh: "直接跳转微软官方登录页，支持 @outlook.com、@hotmail.com、@live.com、@msn.com 及 Microsoft 365 邮箱。无需手动填写任何服务器或令牌信息，登录后自动开启加密实时收信。",
-            help_en: "Sign in directly with your Microsoft account (@outlook.com, @hotmail.com, @live.com, @msn.com, or Microsoft 365). Email address, server settings, and encrypted sync are configured automatically.",
+            help_zh: "直接跳转微软官方登录页，通过 Microsoft Graph 官方加密接口收信，支持 @outlook.com、@hotmail.com、@live.com、@msn.com 及 Microsoft 365。无需在网页端开启 IMAP，也无需手动填写任何服务器或令牌。",
+            help_en: "Sign in directly with your Microsoft account via official Microsoft Graph API (@outlook.com, @hotmail.com, @live.com, @msn.com, or Microsoft 365). No web IMAP toggle or manual setup needed.",
             action_links: OUTLOOK_LINKS,
         },
         ProviderKind::QqMail => ProviderTemplate {
@@ -303,9 +303,9 @@ pub fn oauth_token_endpoint(kind: ProviderKind) -> Option<&'static str> {
 pub fn oauth_scopes(kind: ProviderKind) -> Option<&'static str> {
     match kind {
         ProviderKind::Gmail => Some("https://mail.google.com/ email"),
-        ProviderKind::Outlook => {
-            Some("https://outlook.office.com/IMAP.AccessAsUser.All offline_access openid profile email")
-        }
+        ProviderKind::Outlook => Some(
+            "https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read offline_access openid profile email",
+        ),
         _ => None,
     }
 }
@@ -313,7 +313,9 @@ pub fn oauth_scopes(kind: ProviderKind) -> Option<&'static str> {
 /// Scope string sent when refreshing an access token (required/recommended by Microsoft v2.0).
 pub fn oauth_refresh_scopes(kind: ProviderKind) -> Option<&'static str> {
     match kind {
-        ProviderKind::Outlook => Some("https://outlook.office.com/IMAP.AccessAsUser.All offline_access"),
+        ProviderKind::Outlook => {
+            Some("https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read offline_access")
+        }
         _ => None,
     }
 }
@@ -439,7 +441,7 @@ mod tests {
         assert!(!outlook_cid.is_empty());
         assert_eq!(oauth_redirect_uri(ProviderKind::Outlook, 43123), "http://localhost:43123");
         let outlook_url = build_oauth_authorize_url(ProviderKind::Outlook, outlook_cid, 43123, &pkce).unwrap();
-        assert!(outlook_url.contains("IMAP.AccessAsUser.All"));
+        assert!(outlook_url.contains("Mail.Read"));
         assert!(outlook_url.contains("openid"));
         assert!(outlook_url.contains("offline_access"));
         assert!(outlook_url.contains("http%3A%2F%2Flocalhost%3A43123"));
