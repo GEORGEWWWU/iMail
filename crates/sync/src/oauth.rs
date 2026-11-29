@@ -236,12 +236,15 @@ async fn wait_for_loopback_code(
             ),
         };
         let html = format!(
-            "<!doctype html><html><head><meta charset=\"utf-8\"><title>{title}</title>\
-             <style>body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#F4F4F5;color:#18181B}}\
-             @media(prefers-color-scheme:dark){{body{{background:#0E0E10;color:#F4F4F5}}.card{{background:#18181B;box-shadow:none}}}}\
-             .card{{background:#FFFFFF;padding:32px 36px;border-radius:14px;max-width:440px;box-shadow:0 8px 30px rgba(0,0,0,.06)}}\
-             .dot{{display:inline-block;width:10px;height:10px;border-radius:50%;background:{accent};margin-right:8px}}\
-             h2{{margin:0 0 10px;font-size:18px;display:flex;align-items:center}}p{{margin:0;font-size:14px;line-height:1.6;opacity:.8}}</style></head>\
+            "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"color-scheme\" content=\"light dark\"><title>{title}</title>\
+             <style>\
+             :root{{--bg:#F4F4F5;--card:#FFFFFF;--text:#111827;--muted:#4B5563;--shadow:0 8px 30px rgba(0,0,0,.08)}}\
+             @media(prefers-color-scheme:dark){{:root{{--bg:#0E0E10;--card:#1B1B1E;--text:#F4F4F5;--muted:#A1A1AA;--shadow:0 12px 36px rgba(0,0,0,.45)}}}}\
+             body{{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text)}}\
+             .card{{background:var(--card);color:var(--text);padding:32px 36px;border-radius:14px;max-width:440px;box-shadow:var(--shadow)}}\
+             .dot{{display:inline-block;width:10px;height:10px;border-radius:50%;background:{accent};margin-right:9px;flex-shrink:0}}\
+             h2{{margin:0 0 10px;font-size:18px;font-weight:600;color:var(--text);display:flex;align-items:center}}\
+             p{{margin:0;font-size:14px;line-height:1.65;color:var(--muted)}}</style></head>\
              <body><div class=\"card\"><h2><span class=\"dot\"></span>{title}</h2><p>{msg}</p></div></body></html>"
         );
         let resp = format!(
@@ -271,13 +274,40 @@ async fn post_token_form(endpoint: &str, form: &[(&str, String)]) -> Result<OAut
         .extend_pairs(form.iter().map(|(k, v)| (*k, v.as_str())))
         .finish();
 
-    let tcp = proxy::connect_tcp(&host, port).await?;
     let connector = build_tls_connector()?;
     let server_name = ServerName::try_from(host.clone())
         .map_err(|_| anyhow::anyhow!("Invalid token hostname: {host}"))?;
-    let mut tls = tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
-        .await
-        .context("OAuth 令牌端点 TLS 握手超时")??;
+    let mut tls = {
+        let mut last_err = None;
+        let mut connected = None;
+        for attempt in 0..3u32 {
+            match proxy::connect_tcp(&host, port).await {
+                Ok(tcp) => {
+                    match tokio::time::timeout(
+                        Duration::from_secs(15),
+                        connector.connect(server_name.clone(), tcp),
+                    )
+                    .await
+                    {
+                        Ok(Ok(stream)) => {
+                            connected = Some(stream);
+                            break;
+                        }
+                        Ok(Err(e)) => last_err = Some(anyhow::Error::from(e)),
+                        Err(_) => last_err = Some(anyhow::anyhow!("OAuth 令牌端点 TLS 握手超时")),
+                    }
+                }
+                Err(e) => last_err = Some(e),
+            }
+            if attempt < 2 {
+                tokio::time::sleep(Duration::from_millis(if attempt == 0 { 300 } else { 700 })).await;
+            }
+        }
+        match connected {
+            Some(stream) => stream,
+            None => return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("OAuth 令牌端点连接失败"))),
+        }
+    };
 
     let req = format!(
         "POST {path} HTTP/1.1\r\n\
@@ -292,10 +322,7 @@ async fn post_token_form(endpoint: &str, form: &[(&str, String)]) -> Result<OAut
     tls.write_all(req.as_bytes()).await?;
     tls.flush().await?;
 
-    let mut raw = Vec::new();
-    tokio::time::timeout(Duration::from_secs(20), tls.read_to_end(&mut raw))
-        .await
-        .context("读取 OAuth 令牌响应超时")??;
+    let raw = read_http_response_tolerant(&mut tls).await?;
 
     let Some(split_pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         bail!("OAuth 令牌端点返回了无效的 HTTP 响应");
@@ -377,6 +404,99 @@ pub fn extract_identity_from_jwt(jwt: &str) -> (Option<String>, Option<String>) 
     (email, name)
 }
 
+/// Reads a full HTTP/1.1 response over TLS while cleanly tolerating peers/proxies
+/// (such as Microsoft Entra ID / Azure Front Door with `Connection: close`) that drop
+/// the TCP connection after sending the body without emitting a TLS `close_notify` alert.
+async fn read_http_response_tolerant<S>(stream: &mut S) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            if header_end.is_some() {
+                break;
+            }
+            bail!("读取 OAuth 令牌响应超时");
+        }
+
+        match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => {
+                raw.extend_from_slice(&chunk[..n]);
+                if header_end.is_none() {
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        header_end = Some(pos + 4);
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        for line in hdr.lines().skip(1) {
+                            if let Some((name, val)) = line.split_once(':') {
+                                let name = name.trim().to_ascii_lowercase();
+                                let val = val.trim();
+                                if name == "content-length" {
+                                    content_length = val.parse::<usize>().ok();
+                                } else if name == "transfer-encoding"
+                                    && val.to_ascii_lowercase().contains("chunked")
+                                {
+                                    is_chunked = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(body_start) = header_end {
+                    let body = &raw[body_start..];
+                    if let Some(expected) = content_length {
+                        if body.len() >= expected {
+                            break;
+                        }
+                    } else if is_chunked && chunked_body_complete(body) {
+                        break;
+                    }
+                }
+            }
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof && header_end.is_some() => {
+                // Peer closed TCP after delivering the HTTP payload without TLS close_notify.
+                break;
+            }
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => {
+                if header_end.is_some() {
+                    break;
+                }
+                bail!("读取 OAuth 令牌响应超时");
+            }
+        }
+    }
+    Ok(raw)
+}
+
+fn chunked_body_complete(input: &[u8]) -> bool {
+    let mut rest = input;
+    while let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") {
+        let size_line = String::from_utf8_lossy(&rest[..pos]);
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        let Ok(len) = usize::from_str_radix(hex, 16) else {
+            return false;
+        };
+        let after_size = &rest[pos + 2..];
+        if len == 0 {
+            return after_size.starts_with(b"\r\n") || after_size.windows(4).any(|w| w == b"\r\n\r\n");
+        }
+        if after_size.len() < len + 2 {
+            return false;
+        }
+        rest = &after_size[len + 2..];
+    }
+    false
+}
+
 fn decode_chunked_bytes(input: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = input;
@@ -427,7 +547,44 @@ mod tests {
         raw.extend_from_slice(chunk.as_bytes());
         raw.extend_from_slice(body);
         raw.extend_from_slice(b"\r\n0\r\n\r\n");
+        assert!(chunked_body_complete(&raw));
         let decoded = decode_chunked_bytes(&raw);
         assert_eq!(decoded, body);
+    }
+
+    #[tokio::test]
+    async fn reads_http_response_despite_missing_tls_close_notify() {
+        struct EofAfterPayload {
+            data: Vec<u8>,
+            pos: usize,
+        }
+        impl tokio::io::AsyncRead for EofAfterPayload {
+            fn poll_read(
+                mut self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                if self.pos < self.data.len() {
+                    let rem = &self.data[self.pos..];
+                    let take = rem.len().min(buf.remaining());
+                    buf.put_slice(&rem[..take]);
+                    self.pos += take;
+                    std::task::Poll::Ready(Ok(()))
+                } else {
+                    std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "peer closed connection without sending TLS close_notify",
+                    )))
+                }
+            }
+        }
+
+        let payload = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"access_token\":\"ok\"}";
+        let mut stream = EofAfterPayload {
+            data: payload.to_vec(),
+            pos: 0,
+        };
+        let raw = read_http_response_tolerant(&mut stream).await.unwrap();
+        assert_eq!(raw, payload);
     }
 }
