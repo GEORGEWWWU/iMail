@@ -213,12 +213,12 @@ pub fn netease_imap_server(email: &str) -> Option<ServerConfig> {
 }
 
 /// Normalizes a user-pasted IMAP credential according to provider format rules:
-/// - Google App Passwords (`abcd efgh ijkl mnop`) and QQ/NetEase 16-char auth codes have internal
-///   whitespace stripped so direct copy-paste from provider pages always works.
-/// - iCloud App-Specific Passwords (`xxxx-xxxx-xxxx-xxxx`), custom passwords, and OAuth tokens
-///   only trim outer whitespace.
+/// - Google App Passwords and QQ auth codes have internal whitespace stripped.
+/// - NetEase auth codes, iCloud App-Specific Passwords, custom passwords, and OAuth
+///   tokens only trim outer whitespace.
 pub fn normalize_imap_secret(kind: ProviderKind, auth_kind: AuthKind, raw: &str) -> String {
     match (kind, auth_kind) {
+        (ProviderKind::NetEase163, AuthKind::ImapAuthCode) => raw.trim().to_string(),
         (ProviderKind::Gmail, AuthKind::AppPassword)
         | (_, AuthKind::ImapAuthCode) => raw.chars().filter(|c| !c.is_whitespace()).collect(),
         _ => raw.trim().to_string(),
@@ -436,6 +436,14 @@ mod tests {
         assert_eq!(
             normalize_imap_secret(ProviderKind::QqMail, AuthKind::ImapAuthCode, " abcd efgh "),
             "abcdefgh"
+        );
+        assert_eq!(
+            normalize_imap_secret(ProviderKind::NetEase163, AuthKind::ImapAuthCode, " \r\nAa7xK2mQp3bRw9Zn\t"),
+            "Aa7xK2mQp3bRw9Zn"
+        );
+        assert_eq!(
+            normalize_imap_secret(ProviderKind::NetEase163, AuthKind::ImapAuthCode, " Aa7x K2mQ "),
+            "Aa7x K2mQ"
         );
         assert_eq!(
             normalize_imap_secret(ProviderKind::ICloud, AuthKind::AppPassword, " abcd-efgh-ijkl-mnop "),

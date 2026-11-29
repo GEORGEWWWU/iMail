@@ -1351,7 +1351,7 @@ mod tests {
         let email = "user@126.com";
         let secret = StoredSecret {
             username: email.into(),
-            secret: "ABCDEFGHIJKLMNOP".into(),
+            secret: "Aa7xK2mQp3bRw9Zn".into(),
             refresh_token: None,
             expires_at_ts: None,
             oauth_client_id: None,
@@ -1369,7 +1369,7 @@ mod tests {
                 },
                 async {
                     server.write_all(b"* OK Coremail ready\r\n").await.unwrap();
-                    let tag = mock_command(&mut server, "LOGIN \"user@126.com\" \"ABCDEFGHIJKLMNOP\"").await;
+                    let tag = mock_command(&mut server, "LOGIN \"user@126.com\" \"Aa7xK2mQp3bRw9Zn\"").await;
                     server.write_all(format!("{tag} OK Logged in\r\n").as_bytes()).await.unwrap();
                     let tag = mock_command(&mut server, "ID (\"name\" \"iMail\" \"version\" \"1.0.0\" \"vendor\" \"iMail\")").await;
                     server.write_all(format!("* ID NIL\r\n{tag} OK ID completed\r\n").as_bytes()).await.unwrap();
