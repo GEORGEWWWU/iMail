@@ -1,5 +1,5 @@
 use crate::ui::theme::Palette;
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Datelike, Local, TimeZone};
 use domain::SyncState;
 use gpui_kit::*;
 
@@ -18,25 +18,19 @@ pub fn sync_status_dot(state: &SyncState, p: Palette) -> impl IntoElement {
         .flex_shrink_0()
 }
 
-pub fn format_relative_time(ts: i64, zh: bool) -> String {
-    let now = Utc::now().timestamp();
-    let diff = (now - ts).max(0);
-    if diff < 60 {
-        return if zh { "刚刚".into() } else { "Now".into() };
-    }
-    if diff < 3600 {
-        let m = diff / 60;
-        return if zh { format!("{m}分") } else { format!("{m}m") };
-    }
-    if diff < 86_400 {
-        let h = diff / 3600;
-        return if zh { format!("{h}时") } else { format!("{h}h") };
-    }
-    if let Some(dt) = Local.timestamp_opt(ts, 0).single() {
-        dt.format("%m/%d").to_string()
+pub fn format_mail_list_time(ts: i64) -> String {
+    let Some(dt) = Local.timestamp_opt(ts, 0).single() else {
+        return "--".into();
+    };
+    let today = Local::now().date_naive();
+    let format = if dt.date_naive() == today {
+        "%H:%M"
+    } else if dt.year() == today.year() {
+        "%m/%d"
     } else {
-        "--".into()
-    }
+        "%Y-%m-%d"
+    };
+    dt.format(format).to_string()
 }
 
 pub fn format_full_time(ts: i64) -> String {

@@ -1674,7 +1674,6 @@ impl IMailApp {
 
     fn render_mail_list(&self, p: Palette, is_dark: bool, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let s = strings(self.settings.locale);
-        let zh = self.settings.locale == Locale::ZhCn;
         let total_pages = (self.total_messages + PAGE_SIZE - 1).max(1) / PAGE_SIZE;
 
         let filters = [
@@ -1892,7 +1891,7 @@ impl IMailApp {
                                                             .text_size(px(11.0))
                                                             .text_color(p.text_muted)
                                                             .flex_shrink_0()
-                                                            .child(format_relative_time(msg.date_ts, zh)),
+                                                            .child(format_mail_list_time(msg.date_ts)),
                                                     ),
                                             )
                                             .child(
