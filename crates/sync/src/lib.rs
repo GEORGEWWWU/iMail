@@ -97,6 +97,37 @@ async fn connect_imap_tls(
     auth_kind: AuthKind,
     secret: &StoredSecret,
 ) -> Result<ImapTlsSession> {
+    let mut last_err = None;
+    for attempt in 0..3u32 {
+        match connect_imap_tls_once(server, email, auth_kind, secret).await {
+            Ok(session) => return Ok(session),
+            Err(err) => {
+                if err.is::<AuthenticationRejected>() {
+                    return Err(err);
+                }
+                warn!(
+                    host = %server.imap_host,
+                    attempt = attempt + 1,
+                    error = %err,
+                    "Transient IMAP TLS connect failure; retrying"
+                );
+                last_err = Some(err);
+                if attempt < 2 {
+                    let delay_ms = if attempt == 0 { 300 } else { 800 };
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("IMAP connection failed")))
+}
+
+async fn connect_imap_tls_once(
+    server: &ServerConfig,
+    email: &str,
+    auth_kind: AuthKind,
+    secret: &StoredSecret,
+) -> Result<ImapTlsSession> {
     if !server.use_tls {
         bail!("Refusing non-TLS IMAP connection; TLS certificate validation is mandatory.");
     }
@@ -883,7 +914,16 @@ impl SyncManager {
                         connection = None;
                         failures = failures.saturating_add(1);
                         warn!(account_id = %account.id, error = %err, "INBOX check failed");
-                        classify_sync_error(err)
+                        let classified = classify_sync_error(err);
+                        if classified != SyncState::AuthExpired
+                            && failures == 1
+                            && state == SyncState::ConnectedIdle
+                        {
+                            // Absorb single transient proxy/TLS blip without flashing red dot
+                            SyncState::Syncing
+                        } else {
+                            classified
+                        }
                     }
                 };
                 let changed = state != next_state;
@@ -938,9 +978,20 @@ impl SyncManager {
                                 }
                             }
                             Err(_) => {
-                                debug!(account_id = %account.id, "IMAP IDLE interrupted; reconnecting");
-                                connection = None;
                                 idle_failures = idle_failures.saturating_add(1);
+                                let still_alive = tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    session.noop(),
+                                )
+                                .await
+                                .map(|r| r.is_ok())
+                                .unwrap_or(false);
+                                if !still_alive {
+                                    debug!(account_id = %account.id, "IMAP IDLE interrupted and NOOP failed; reconnecting");
+                                    connection = None;
+                                } else {
+                                    debug!(account_id = %account.id, "IMAP IDLE interrupted but session survived NOOP");
+                                }
                             }
                         }
                     }
