@@ -6,6 +6,202 @@ const TRAY_ICON_RGBA: &[u8] = include_bytes!("../../../assets/imail-tray-32.rgba
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/imail-icon-256.png");
 pub const IMAIL_AUMID: &str = "iMail.Desktop";
 
+const SOUND_OUTLOOK_WAV: &[u8] = include_bytes!("../../../assets/sounds/outlook.wav");
+const SOUND_APPLE_MAIL_WAV: &[u8] = include_bytes!("../../../assets/sounds/apple_mail.wav");
+const SOUND_GMAIL_WAV: &[u8] = include_bytes!("../../../assets/sounds/gmail.wav");
+const SOUND_GOOGLE_PIZZICATO_WAV: &[u8] = include_bytes!("../../../assets/sounds/google_pizzicato.wav");
+const SOUND_TEAMS_WAV: &[u8] = include_bytes!("../../../assets/sounds/teams.wav");
+
+#[derive(Debug, Clone, Copy)]
+pub struct SoundPreset {
+    pub id: &'static str,
+    pub label_zh: &'static str,
+    pub label_en: &'static str,
+}
+
+pub const NOTIFICATION_SOUNDS: &[SoundPreset] = &[
+    SoundPreset {
+        id: "outlook",
+        label_zh: "Outlook 官方",
+        label_en: "Outlook Official",
+    },
+    SoundPreset {
+        id: "apple_mail",
+        label_zh: "Apple Mail 官方",
+        label_en: "Apple Mail",
+    },
+    SoundPreset {
+        id: "gmail",
+        label_zh: "Gmail / Google",
+        label_en: "Gmail / Google",
+    },
+    SoundPreset {
+        id: "google_pizzicato",
+        label_zh: "Google 拨弦",
+        label_en: "Google Pizzicato",
+    },
+    SoundPreset {
+        id: "teams",
+        label_zh: "Microsoft 消息",
+        label_en: "Microsoft Chime",
+    },
+];
+
+fn sound_wav_bytes(sound_id: &str) -> &'static [u8] {
+    match sound_id {
+        "apple_mail" => SOUND_APPLE_MAIL_WAV,
+        "gmail" => SOUND_GMAIL_WAV,
+        "google_pizzicato" => SOUND_GOOGLE_PIZZICATO_WAV,
+        "teams" => SOUND_TEAMS_WAV,
+        _ => SOUND_OUTLOOK_WAV,
+    }
+}
+
+struct ParsedWavPcm {
+    channels: u16,
+    sample_rate: u32,
+    bits_per_sample: u16,
+    pcm_bytes: Vec<u8>,
+}
+
+fn parse_and_scale_wav(wav: &[u8], volume_percent: u8) -> Option<ParsedWavPcm> {
+    if wav.len() < 44 || &wav[0..4] != b"RIFF" || &wav[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut channels = 1u16;
+    let mut sample_rate = 24_000u32;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while offset + 8 <= wav.len() {
+        let chunk_id = &wav[offset..offset + 4];
+        let chunk_size = u32::from_le_bytes([
+            wav[offset + 4],
+            wav[offset + 5],
+            wav[offset + 6],
+            wav[offset + 7],
+        ]) as usize;
+        let payload_start = offset + 8;
+        let payload_end = payload_start.saturating_add(chunk_size).min(wav.len());
+        if chunk_id == b"fmt " && payload_end - payload_start >= 16 {
+            let p = &wav[payload_start..payload_end];
+            let audio_format = u16::from_le_bytes([p[0], p[1]]);
+            if audio_format != 1 {
+                return None;
+            }
+            channels = u16::from_le_bytes([p[2], p[3]]);
+            sample_rate = u32::from_le_bytes([p[4], p[5], p[6], p[7]]);
+            bits_per_sample = u16::from_le_bytes([p[14], p[15]]);
+        } else if chunk_id == b"data" {
+            data_slice = Some(&wav[payload_start..payload_end]);
+        }
+        offset = payload_start.saturating_add(chunk_size + (chunk_size & 1));
+    }
+
+    let raw = data_slice?;
+    if bits_per_sample != 16 || channels == 0 || sample_rate == 0 || raw.len() < 2 {
+        return None;
+    }
+
+    // Perceptual volume curve so 50% sounds natural (~-9 dB) while 100% is full crisp level.
+    let vol = (volume_percent.min(100) as f32 / 100.0).powf(1.5);
+    let mut scaled = Vec::with_capacity(raw.len());
+    for pair in raw.chunks_exact(2) {
+        let s = i16::from_le_bytes([pair[0], pair[1]]);
+        let v = (s as f32 * vol).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        scaled.extend_from_slice(&v.to_le_bytes());
+    }
+
+    Some(ParsedWavPcm {
+        channels,
+        sample_rate,
+        bits_per_sample,
+        pcm_bytes: scaled,
+    })
+}
+
+/// Plays one of the built-in official platform notification sounds asynchronously
+/// using Win32 `waveOut` with exact software volume scaling (`0..=100`).
+/// Works reliably in both foreground and background/tray mode without altering system master volume.
+pub fn play_notification_sound(sound_id: &str, volume_percent: u8) {
+    if volume_percent == 0 {
+        return;
+    }
+    let wav = sound_wav_bytes(sound_id);
+    let Some(parsed) = parse_and_scale_wav(wav, volume_percent) else {
+        return;
+    };
+
+    #[cfg(windows)]
+    {
+        std::thread::spawn(move || {
+            use windows::Win32::Media::Audio::{
+                CALLBACK_NULL, HWAVEOUT, WAVE_FORMAT_PCM, WAVE_MAPPER, WAVEFORMATEX, WAVEHDR,
+                WHDR_DONE, waveOutClose, waveOutOpen, waveOutPrepareHeader,
+                waveOutUnprepareHeader, waveOutWrite,
+            };
+
+            let block_align = parsed.channels * (parsed.bits_per_sample / 8);
+            let avg_bytes_per_sec = parsed.sample_rate * u32::from(block_align);
+            let format = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_PCM as u16,
+                nChannels: parsed.channels,
+                nSamplesPerSec: parsed.sample_rate,
+                nAvgBytesPerSec: avg_bytes_per_sec,
+                nBlockAlign: block_align,
+                wBitsPerSample: parsed.bits_per_sample,
+                cbSize: 0,
+            };
+
+            let mut pcm = parsed.pcm_bytes;
+            let mut hwo = HWAVEOUT::default();
+            unsafe {
+                let rc = waveOutOpen(
+                    Some(&mut hwo),
+                    WAVE_MAPPER,
+                    &format,
+                    0,
+                    0,
+                    CALLBACK_NULL,
+                );
+                if rc != 0 {
+                    return;
+                }
+
+                let mut header = WAVEHDR {
+                    lpData: windows::core::PSTR(pcm.as_mut_ptr()),
+                    dwBufferLength: pcm.len() as u32,
+                    ..Default::default()
+                };
+
+                if waveOutPrepareHeader(hwo, &mut header, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
+                    if waveOutWrite(hwo, &mut header, std::mem::size_of::<WAVEHDR>() as u32) == 0 {
+                        let est_ms = ((pcm.len() as u64 * 1000) / avg_bytes_per_sec.max(1) as u64).min(4000);
+                        let deadline = std::time::Instant::now()
+                            + std::time::Duration::from_millis(est_ms + 300);
+                        while (header.dwFlags & WHDR_DONE) == 0
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                    }
+                    let _ = waveOutUnprepareHeader(
+                        hwo,
+                        &mut header,
+                        std::mem::size_of::<WAVEHDR>() as u32,
+                    );
+                }
+                let _ = waveOutClose(hwo);
+            }
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = parsed;
+    }
+}
+
 /// Resolves the persistent non-C: data directory (`<NonCDrive>:\iMailData`).
 /// Kept OUTSIDE the executable's directory so upgrading, downgrading, moving,
 /// or uninstalling `iMail.exe` NEVER deletes user mail cache, settings, or vault data.
@@ -433,7 +629,7 @@ pub fn show_mail_toast_notification(
             .unwrap_or_default();
 
         let toast_xml = format!(
-            r#"<toast activationType="protocol" launch="{launch_escaped}"><visual><binding template="ToastGeneric">{avatar_xml}<text>{title_xml}</text><text>{subj_xml}</text><text>{snip_xml}</text></binding></visual></toast>"#
+            r#"<toast activationType="protocol" launch="{launch_escaped}"><visual><binding template="ToastGeneric">{avatar_xml}<text>{title_xml}</text><text>{subj_xml}</text><text>{snip_xml}</text></binding></visual><audio silent="true"/></toast>"#
         );
 
         let ps_xml = toast_xml.replace('\'', "''");
@@ -733,5 +929,16 @@ mod tests {
             Some("acc-123-1-99".to_string())
         );
         assert_eq!(parse_open_msg_id_from_url("https://example.com?msg=1"), None);
+    }
+
+    #[test]
+    fn embedded_official_notification_sounds_are_valid_pcm_wavs() {
+        for preset in NOTIFICATION_SOUNDS {
+            let parsed = parse_and_scale_wav(sound_wav_bytes(preset.id), 50)
+                .unwrap_or_else(|| panic!("invalid embedded wav for {}", preset.id));
+            assert_eq!(parsed.bits_per_sample, 16);
+            assert!(parsed.sample_rate >= 16_000);
+            assert!(parsed.pcm_bytes.len() > 4000);
+        }
     }
 }

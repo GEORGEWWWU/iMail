@@ -296,6 +296,18 @@ pub enum ThemeMode {
     Dark,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_sound_volume() -> u8 {
+    50
+}
+
+fn default_sound_id() -> String {
+    "outlook".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub theme: ThemeMode,
@@ -308,6 +320,12 @@ pub struct AppSettings {
     pub auto_start_enabled: bool,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default = "default_true")]
+    pub notification_sound_enabled: bool,
+    #[serde(default = "default_sound_volume")]
+    pub notification_sound_volume: u8,
+    #[serde(default = "default_sound_id")]
+    pub notification_sound_id: String,
 }
 
 impl Default for AppSettings {
@@ -322,6 +340,9 @@ impl Default for AppSettings {
             max_body_cache_mb: 128,
             auto_start_enabled: false,
             sidebar_collapsed: false,
+            notification_sound_enabled: true,
+            notification_sound_volume: 50,
+            notification_sound_id: default_sound_id(),
         }
     }
 }

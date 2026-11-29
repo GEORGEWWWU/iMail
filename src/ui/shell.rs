@@ -8,9 +8,10 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use mime_reader::SafeBlock;
+use mime_reader::{InlineSpan, SafeBlock, TextAlign};
 use security::{CredentialStore, StoredSecret};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -587,15 +588,25 @@ impl IMailApp {
                             this.sync_in_flight = false;
                         }
                         this.reload_all();
-                        if this.settings.notifications_enabled && !incoming_notices.is_empty() {
-                            for notice in incoming_notices.iter().take(3) {
-                                platform_windows::show_mail_toast_notification(
-                                    &notice.msg_id,
-                                    &notice.from_name,
-                                    &notice.subject,
-                                    &notice.snippet,
-                                    notice.avatar_path.as_deref(),
+                        if !incoming_notices.is_empty() {
+                            if this.settings.notification_sound_enabled
+                                && this.settings.notification_sound_volume > 0
+                            {
+                                platform_windows::play_notification_sound(
+                                    &this.settings.notification_sound_id,
+                                    this.settings.notification_sound_volume,
                                 );
+                            }
+                            if this.settings.notifications_enabled {
+                                for notice in incoming_notices.iter().take(3) {
+                                    platform_windows::show_mail_toast_notification(
+                                        &notice.msg_id,
+                                        &notice.from_name,
+                                        &notice.subject,
+                                        &notice.snippet,
+                                        notice.avatar_path.as_deref(),
+                                    );
+                                }
                             }
                         }
                         cx.notify();
@@ -3067,6 +3078,76 @@ impl IMailApp {
                                     .child(div().h(px(1.0)).w_full().bg(p.bg_field)),
                             )
                             .child(if let Some(doc) = safe_doc {
+                                let render_rich_spans = |id_key: String,
+                                                         spans: Vec<InlineSpan>,
+                                                         base_size: f32,
+                                                         base_weight: FontWeight,
+                                                         default_color: Rgba,
+                                                         order: u64,
+                                                         cx: &mut Context<Self>|
+                                 -> AnyElement {
+                                    let (full_text, highlights, link_ranges) =
+                                        build_rich_text_runs(&spans, is_dark, p, default_color);
+                                    if link_ranges.is_empty() {
+                                        div()
+                                            .cursor_text()
+                                            .text_size(px(base_size))
+                                            .line_height(px((base_size * 1.58).max(20.0)))
+                                            .font_weight(base_weight)
+                                            .text_color(default_color)
+                                            .child(
+                                                SelectableText::new(SharedString::from(id_key), full_text)
+                                                    .highlights(highlights)
+                                                    .document_order(order)
+                                                    .selection_color(sel_color),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        let ranges_only: Vec<Range<usize>> =
+                                            link_ranges.iter().map(|(r, _, _)| r.clone()).collect();
+                                        let link_targets: Vec<(String, String)> = link_ranges
+                                            .iter()
+                                            .map(|(_, href, domain)| (href.clone(), domain.clone()))
+                                            .collect();
+                                        let first_href = link_targets
+                                            .first()
+                                            .map(|(h, _)| h.clone());
+                                        let styled = StyledText::new(full_text).with_highlights(highlights);
+                                        let interactive = InteractiveText::new(
+                                            SharedString::from(id_key),
+                                            styled,
+                                        )
+                                        .on_click(ranges_only, move |ix, _, _| {
+                                            if let Some((href, _)) = link_targets.get(ix) {
+                                                let _ = platform_windows::open_external_url(href);
+                                            }
+                                        });
+                                        div()
+                                            .text_size(px(base_size))
+                                            .line_height(px((base_size * 1.58).max(20.0)))
+                                            .font_weight(base_weight)
+                                            .text_color(default_color)
+                                            .on_mouse_down(
+                                                MouseButton::Right,
+                                                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                                    cx.stop_propagation();
+                                                    window.focus(&this.reader_focus, cx);
+                                                    let selected = TextSelection::selected_text(window, cx)
+                                                        .trim()
+                                                        .to_string();
+                                                    this.reader_context_menu = Some(ReaderContextMenu {
+                                                        position: ev.position,
+                                                        selected_text: selected,
+                                                        link_href: first_href.clone(),
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(interactive)
+                                            .into_any_element()
+                                    }
+                                };
+
                                 div()
                                     .flex()
                                     .flex_col()
@@ -3074,84 +3155,107 @@ impl IMailApp {
                                     .children(doc.blocks.into_iter().enumerate().map(|(bi, block)| {
                                         let order = 10 + bi as u64;
                                         match block {
-                                            SafeBlock::Heading { level, text } => div()
-                                                .cursor_text()
-                                                .text_size(if level == 1 { px(18.0) } else if level == 2 { px(16.0) } else { px(14.5) })
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(p.text_primary)
-                                                .pt(px(4.0))
-                                                .child(
-                                                    SelectableText::new(
-                                                        SharedString::from(format!("r-{ep}-blk-{bi}")),
-                                                        text,
+                                            SafeBlock::Heading {
+                                                level,
+                                                spans,
+                                                font_size_px,
+                                                align,
+                                            } => {
+                                                let sz = font_size_px
+                                                    .map(|fs| (fs * 0.65).clamp(17.0, 26.0))
+                                                    .unwrap_or(if level == 1 {
+                                                        22.0
+                                                    } else if level == 2 {
+                                                        18.0
+                                                    } else {
+                                                        15.5
+                                                    });
+                                                let el = render_rich_spans(
+                                                    format!("r-{ep}-blk-{bi}"),
+                                                    spans,
+                                                    sz,
+                                                    FontWeight::SEMIBOLD,
+                                                    p.text_primary,
+                                                    order,
+                                                    cx,
+                                                );
+                                                let mut wrap = div().pt(px(4.0)).w_full();
+                                                if align == TextAlign::Center {
+                                                    wrap = wrap.flex().justify_center();
+                                                } else if align == TextAlign::Right {
+                                                    wrap = wrap.flex().justify_end();
+                                                }
+                                                wrap.child(el).into_any_element()
+                                            }
+                                            SafeBlock::Paragraph {
+                                                spans,
+                                                font_size_px,
+                                                align,
+                                            } => {
+                                                let sz = font_size_px
+                                                    .map(|fs| fs.clamp(12.0, 17.5))
+                                                    .unwrap_or(14.0);
+                                                let el = render_rich_spans(
+                                                    format!("r-{ep}-blk-{bi}"),
+                                                    spans,
+                                                    sz,
+                                                    FontWeight::NORMAL,
+                                                    p.text_primary,
+                                                    order,
+                                                    cx,
+                                                );
+                                                let mut wrap = div().w_full();
+                                                if align == TextAlign::Center {
+                                                    wrap = wrap.flex().justify_center();
+                                                } else if align == TextAlign::Right {
+                                                    wrap = wrap.flex().justify_end();
+                                                }
+                                                wrap.child(el).into_any_element()
+                                            }
+                                            SafeBlock::BulletItem { spans } => {
+                                                let el = render_rich_spans(
+                                                    format!("r-{ep}-blk-{bi}"),
+                                                    spans,
+                                                    13.5,
+                                                    FontWeight::NORMAL,
+                                                    p.text_primary,
+                                                    order,
+                                                    cx,
+                                                );
+                                                div()
+                                                    .pl(px(10.0))
+                                                    .flex()
+                                                    .items_start()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .mt(px(8.0))
+                                                            .size(px(4.0))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.text_muted)
+                                                            .flex_shrink_0(),
                                                     )
-                                                    .document_order(order)
-                                                    .selection_color(sel_color),
-                                                )
-                                                .into_any_element(),
-                                            SafeBlock::Paragraph(text) => div()
-                                                .cursor_text()
-                                                .text_size(px(14.0))
-                                                .line_height(px(22.0))
-                                                .text_color(p.text_primary)
-                                                .child(
-                                                    SelectableText::new(
-                                                        SharedString::from(format!("r-{ep}-blk-{bi}")),
-                                                        text,
-                                                    )
-                                                    .document_order(order)
-                                                    .selection_color(sel_color),
-                                                )
-                                                .into_any_element(),
-                                            SafeBlock::BulletItem(text) => div()
-                                                .pl(px(10.0))
-                                                .flex()
-                                                .items_start()
-                                                .gap(px(8.0))
-                                                .child(
-                                                    div()
-                                                        .mt(px(8.0))
-                                                        .size(px(4.0))
-                                                        .rounded(px(999.0))
-                                                        .bg(p.text_muted)
-                                                        .flex_shrink_0(),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .cursor_text()
-                                                        .text_size(px(13.5))
-                                                        .line_height(px(21.0))
-                                                        .text_color(p.text_primary)
-                                                        .child(
-                                                            SelectableText::new(
-                                                                SharedString::from(format!("r-{ep}-blk-{bi}")),
-                                                                text,
-                                                            )
-                                                            .document_order(order)
-                                                            .selection_color(sel_color),
-                                                        ),
-                                                )
-                                                .into_any_element(),
-                                            SafeBlock::Quote(text) => div()
-                                                .px(px(14.0))
-                                                .py(px(10.0))
-                                                .rounded(px(8.0))
-                                                .bg(p.bg_subtle)
-                                                .cursor_text()
-                                                .text_size(px(13.0))
-                                                .line_height(px(20.0))
-                                                .text_color(p.text_secondary)
-                                                .child(
-                                                    SelectableText::new(
-                                                        SharedString::from(format!("r-{ep}-blk-{bi}")),
-                                                        text,
-                                                    )
-                                                    .document_order(order)
-                                                    .selection_color(sel_color),
-                                                )
-                                                .into_any_element(),
+                                                    .child(div().flex_1().min_w_0().child(el))
+                                                    .into_any_element()
+                                            }
+                                            SafeBlock::Quote { spans } => {
+                                                let el = render_rich_spans(
+                                                    format!("r-{ep}-blk-{bi}"),
+                                                    spans,
+                                                    13.0,
+                                                    FontWeight::NORMAL,
+                                                    p.text_secondary,
+                                                    order,
+                                                    cx,
+                                                );
+                                                div()
+                                                    .px(px(14.0))
+                                                    .py(px(10.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(p.bg_subtle)
+                                                    .child(el)
+                                                    .into_any_element()
+                                            }
                                             SafeBlock::Code(text) => div()
                                                 .px(px(12.0))
                                                 .py(px(8.0))
@@ -3170,56 +3274,81 @@ impl IMailApp {
                                                     .selection_color(sel_color),
                                                 )
                                                 .into_any_element(),
-                                            SafeBlock::Link { text, href, domain } => {
+                                            SafeBlock::Button {
+                                                text,
+                                                href,
+                                                domain,
+                                                bg_rgb,
+                                                text_rgb,
+                                                align,
+                                            } => {
                                                 let href_open = href.clone();
                                                 let href_ctx = href.clone();
                                                 let domain_toast = domain.clone();
-                                                div()
-                                                    .id(SharedString::from(format!("safe-link-{bi}")))
-                                                    .py(px(2.0))
-                                                    .px(px(4.0))
-                                                    .ml(px(-4.0))
-                                                    .rounded(px(5.0))
-                                                    .hover(|st| st.bg(p.bg_subtle))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(5.0))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        match platform_windows::open_external_url(&href_open) {
-                                                            Ok(_) => this.show_toast(true, format!("已在浏览器打开: {domain_toast}"), cx),
-                                                            Err(e) => this.show_toast(false, format!("链接打开失败: {e}"), cx),
-                                                        }
-                                                        cx.notify();
-                                                    }))
-                                                    .on_mouse_down(
-                                                        MouseButton::Right,
-                                                        cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                                                            cx.stop_propagation();
-                                                            window.focus(&this.reader_focus, cx);
-                                                            let selected = TextSelection::selected_text(window, cx)
-                                                                .trim()
-                                                                .to_string();
-                                                            this.reader_context_menu = Some(ReaderContextMenu {
-                                                                position: ev.position,
-                                                                selected_text: selected,
-                                                                link_href: Some(href_ctx.clone()),
-                                                            });
+                                                let btn_bg = rgb(bg_rgb);
+                                                let btn_fg = text_rgb
+                                                    .map(rgb)
+                                                    .unwrap_or_else(|| contrasting_button_text(bg_rgb));
+                                                let mut row = div().py(px(4.0)).w_full().flex();
+                                                if align == TextAlign::Center {
+                                                    row = row.justify_center();
+                                                } else if align == TextAlign::Right {
+                                                    row = row.justify_end();
+                                                }
+                                                row.child(
+                                                    div()
+                                                        .id(SharedString::from(format!("safe-btn-{bi}")))
+                                                        .px(px(18.0))
+                                                        .py(px(8.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(btn_bg)
+                                                        .hover(|st| st.opacity(0.9))
+                                                        .active(|st| st.opacity(0.82))
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(btn_fg)
+                                                        .cursor_pointer()
+                                                        .child(text)
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            match platform_windows::open_external_url(&href_open) {
+                                                                Ok(_) => this.show_toast(
+                                                                    true,
+                                                                    format!("已在浏览器打开: {domain_toast}"),
+                                                                    cx,
+                                                                ),
+                                                                Err(e) => this.show_toast(
+                                                                    false,
+                                                                    format!("链接打开失败: {e}"),
+                                                                    cx,
+                                                                ),
+                                                            }
                                                             cx.notify();
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .text_size(px(13.5))
-                                                            .line_height(px(21.0))
-                                                            .text_color(p.accent_blue)
-                                                            .truncate()
-                                                            .child(text),
-                                                    )
-                                                    .child(lucide_icon(IconName::ArrowUpRight, 12.5, p.accent_blue))
-                                                    .into_any_element()
+                                                        }))
+                                                        .on_mouse_down(
+                                                            MouseButton::Right,
+                                                            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                                                                cx.stop_propagation();
+                                                                window.focus(&this.reader_focus, cx);
+                                                                let selected = TextSelection::selected_text(window, cx)
+                                                                    .trim()
+                                                                    .to_string();
+                                                                this.reader_context_menu = Some(ReaderContextMenu {
+                                                                    position: ev.position,
+                                                                    selected_text: selected,
+                                                                    link_href: Some(href_ctx.clone()),
+                                                                });
+                                                                cx.notify();
+                                                            }),
+                                                        ),
+                                                )
+                                                .into_any_element()
                                             }
+                                            SafeBlock::Divider => div()
+                                                .my(px(4.0))
+                                                .h(px(1.0))
+                                                .w_full()
+                                                .bg(p.bg_field)
+                                                .into_any_element(),
                                             SafeBlock::RemoteImage { src, alt, domain } => {
                                                 if !allow_remote {
                                                     return div()
@@ -4195,6 +4324,301 @@ impl IMailApp {
                                                     ),
                                             ),
                                     )
+                                    // Section 3.5: Global New Mail Notification Sound
+                                    .child({
+                                        let sound_on = self.settings.notification_sound_enabled;
+                                        let cur_vol = self.settings.notification_sound_volume.min(100);
+                                        let cur_sound_id = self.settings.notification_sound_id.clone();
+                                        div()
+                                            .px(px(16.0))
+                                            .py(px(14.0))
+                                            .rounded(px(12.0))
+                                            .bg(p.bg_subtle)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(12.0))
+                                            // Header row: toggle + preview button
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_primary)
+                                                                    .child(if zh {
+                                                                        "全局新邮件提示音"
+                                                                    } else {
+                                                                        "New Mail Alert Sound"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(p.text_muted)
+                                                                    .child(if zh {
+                                                                        "程序在前台或后台托盘运行时收到新邮件均会自动播放"
+                                                                    } else {
+                                                                        "Plays in foreground or system tray whenever new mail arrives"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .id("btn-preview-sound")
+                                                                    .px(px(9.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(p.bg_field)
+                                                                    .hover(|st| st.bg(p.bg_hover))
+                                                                    .active(|st| st.bg(p.bg_selected))
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_primary)
+                                                                    .cursor_pointer()
+                                                                    .child(if zh { "试听" } else { "Preview" })
+                                                                    .on_click(cx.listener(|this, _, _, _| {
+                                                                        let vol = this.settings.notification_sound_volume.max(10);
+                                                                        platform_windows::play_notification_sound(
+                                                                            &this.settings.notification_sound_id,
+                                                                            vol,
+                                                                        );
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                Self::render_flat_switch(
+                                                                    "toggle-notif-sound",
+                                                                    sound_on,
+                                                                    p,
+                                                                )
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    let next = !this.settings.notification_sound_enabled;
+                                                                    this.settings.notification_sound_enabled = next;
+                                                                    let _ = this.db.save_settings(&this.settings);
+                                                                    if next && this.settings.notification_sound_volume > 0 {
+                                                                        platform_windows::play_notification_sound(
+                                                                            &this.settings.notification_sound_id,
+                                                                            this.settings.notification_sound_volume,
+                                                                        );
+                                                                    }
+                                                                    cx.notify();
+                                                                })),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Official platform sound selector
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .flex_wrap()
+                                                    .gap(px(6.0))
+                                                    .opacity(if sound_on { 1.0 } else { 0.45 })
+                                                    .children(
+                                                        platform_windows::NOTIFICATION_SOUNDS
+                                                            .iter()
+                                                            .enumerate()
+                                                            .map(|(si, preset)| {
+                                                                let active = cur_sound_id == preset.id;
+                                                                let pid = preset.id;
+                                                                div()
+                                                                    .id(SharedString::from(format!("sound-preset-{si}")))
+                                                                    .px(px(10.0))
+                                                                    .py(px(5.0))
+                                                                    .rounded(px(7.0))
+                                                                    .bg(if active {
+                                                                        p.accent_green_soft
+                                                                    } else {
+                                                                        p.bg_field
+                                                                    })
+                                                                    .hover(|st| {
+                                                                        st.bg(if active {
+                                                                            p.accent_green_soft
+                                                                        } else {
+                                                                            p.bg_hover
+                                                                        })
+                                                                    })
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(if active {
+                                                                        FontWeight::MEDIUM
+                                                                    } else {
+                                                                        FontWeight::NORMAL
+                                                                    })
+                                                                    .text_color(if active {
+                                                                        p.accent_green
+                                                                    } else {
+                                                                        p.text_secondary
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .child(if zh {
+                                                                        preset.label_zh
+                                                                    } else {
+                                                                        preset.label_en
+                                                                    })
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.settings.notification_sound_id =
+                                                                            pid.to_string();
+                                                                        let _ = this.db.save_settings(&this.settings);
+                                                                        let vol = this
+                                                                            .settings
+                                                                            .notification_sound_volume
+                                                                            .max(10);
+                                                                        platform_windows::play_notification_sound(
+                                                                            pid, vol,
+                                                                        );
+                                                                        cx.notify();
+                                                                    }))
+                                                            }),
+                                                    ),
+                                            )
+                                            // Volume bar (0% - 100%, 10% increments + fine -/+ buttons)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .opacity(if sound_on { 1.0 } else { 0.45 })
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.0))
+                                                            .text_color(p.text_secondary)
+                                                            .child(if zh { "提示音量" } else { "Volume" }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(
+                                                                div()
+                                                                    .id("btn-vol-down")
+                                                                    .size(px(24.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(p.bg_field)
+                                                                    .hover(|st| st.bg(p.bg_hover))
+                                                                    .active(|st| st.bg(p.bg_selected))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(13.0))
+                                                                    .text_color(p.text_primary)
+                                                                    .cursor_pointer()
+                                                                    .child("−")
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        let next = this
+                                                                            .settings
+                                                                            .notification_sound_volume
+                                                                            .saturating_sub(10);
+                                                                        this.settings.notification_sound_volume = next;
+                                                                        let _ = this.db.save_settings(&this.settings);
+                                                                        if next > 0 {
+                                                                            platform_windows::play_notification_sound(
+                                                                                &this.settings.notification_sound_id,
+                                                                                next,
+                                                                            );
+                                                                        }
+                                                                        cx.notify();
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .gap(px(3.0))
+                                                                    .children((1u8..=10u8).map(|step| {
+                                                                        let pct = step * 10;
+                                                                        let filled = cur_vol >= pct;
+                                                                        div()
+                                                                            .id(SharedString::from(format!(
+                                                                                "vol-step-{pct}"
+                                                                            )))
+                                                                            .w(px(16.0))
+                                                                            .h(px(10.0))
+                                                                            .rounded(px(3.0))
+                                                                            .bg(if filled {
+                                                                                p.accent_green
+                                                                            } else {
+                                                                                p.bg_field
+                                                                            })
+                                                                            .hover(|st| {
+                                                                                st.bg(if filled {
+                                                                                    p.accent_green_hover
+                                                                                } else {
+                                                                                    p.bg_hover
+                                                                                })
+                                                                            })
+                                                                            .cursor_pointer()
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, _, cx| {
+                                                                                    this.settings
+                                                                                        .notification_sound_volume =
+                                                                                        pct;
+                                                                                    let _ = this
+                                                                                        .db
+                                                                                        .save_settings(&this.settings);
+                                                                                    platform_windows::play_notification_sound(
+                                                                                        &this.settings.notification_sound_id,
+                                                                                        pct,
+                                                                                    );
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("btn-vol-up")
+                                                                    .size(px(24.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(p.bg_field)
+                                                                    .hover(|st| st.bg(p.bg_hover))
+                                                                    .active(|st| st.bg(p.bg_selected))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_center()
+                                                                    .text_size(px(13.0))
+                                                                    .text_color(p.text_primary)
+                                                                    .cursor_pointer()
+                                                                    .child("+")
+                                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                                        let next = (this
+                                                                            .settings
+                                                                            .notification_sound_volume
+                                                                            + 10)
+                                                                            .min(100);
+                                                                        this.settings.notification_sound_volume = next;
+                                                                        let _ = this.db.save_settings(&this.settings);
+                                                                        platform_windows::play_notification_sound(
+                                                                            &this.settings.notification_sound_id,
+                                                                            next,
+                                                                        );
+                                                                        cx.notify();
+                                                                    })),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w(px(36.0))
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_secondary)
+                                                                    .child(format!("{cur_vol}%")),
+                                                            ),
+                                                    ),
+                                            )
+                                    })
                                     // Section 4: Compact Data & Maintenance
                                     .child(
                                         div()
@@ -6131,4 +6555,138 @@ impl Render for IMailApp {
                 el.child(self.render_confirm_modal(kind, p, cx))
             })
     }
+}
+
+/// Adapts an inline email RGB color (`0xRRGGBB`) for crisp readability on the active theme.
+/// In dark mode, dark charcoal/black text maps to `p.text_primary`, muted grays map to `p.text_secondary`,
+/// and chromatic accent colors (e.g. Microsoft blue `#2672ec`) are gently lifted if too dark.
+fn adapt_email_color(rgb_val: u32, is_dark: bool, p: Palette) -> Hsla {
+    let r = ((rgb_val >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((rgb_val >> 8) & 0xFF) as f32 / 255.0;
+    let b = (rgb_val & 0xFF) as f32 / 255.0;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let chroma = r.max(g).max(b) - r.min(g).min(b);
+
+    if is_dark {
+        if chroma < 0.12 {
+            if luma < 0.30 {
+                return p.text_primary.into();
+            }
+            if luma < 0.62 {
+                return p.text_secondary.into();
+            }
+            return rgb(rgb_val).into();
+        }
+        let mut hsla: Hsla = rgb(rgb_val).into();
+        if hsla.l < 0.58 {
+            hsla.l = (hsla.l + 0.16).min(0.72);
+        }
+        hsla
+    } else {
+        if chroma < 0.12 && luma > 0.80 {
+            return p.text_secondary.into();
+        }
+        let mut hsla: Hsla = rgb(rgb_val).into();
+        if chroma >= 0.12 && hsla.l > 0.68 {
+            hsla.l = 0.45;
+        }
+        hsla
+    }
+}
+
+/// Picks crisp white or dark text for a solid CTA button background.
+fn contrasting_button_text(bg_rgb: u32) -> Rgba {
+    let r = ((bg_rgb >> 16) & 0xFF) as f32 / 255.0;
+    let g = ((bg_rgb >> 8) & 0xFF) as f32 / 255.0;
+    let b = (bg_rgb & 0xFF) as f32 / 255.0;
+    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if luma > 0.62 {
+        rgb(0x141416)
+    } else {
+        rgb(0xFFFFFF)
+    }
+}
+
+/// Builds concatenated plain text, non-overlapping UTF-8 highlight ranges, and clickable link ranges
+/// from sanitized HTML `InlineSpan`s so rich text flows naturally on single lines without awkward wraps.
+fn build_rich_text_runs(
+    spans: &[InlineSpan],
+    is_dark: bool,
+    p: Palette,
+    _default_color: Rgba,
+) -> (
+    String,
+    Vec<(Range<usize>, HighlightStyle)>,
+    Vec<(Range<usize>, String, String)>,
+) {
+    let mut full = String::new();
+    let mut highlights = Vec::new();
+    let mut links = Vec::new();
+
+    for sp in spans {
+        if sp.text.is_empty() {
+            continue;
+        }
+        let start = full.len();
+        full.push_str(&sp.text);
+        let end = full.len();
+        let range = start..end;
+
+        let mut hl = HighlightStyle::default();
+        let mut has_style = false;
+
+        if let Some(ref href) = sp.href {
+            let color = sp
+                .color_rgb
+                .map(|c| adapt_email_color(c, is_dark, p))
+                .unwrap_or_else(|| p.accent_blue.into());
+            hl.color = Some(color);
+            hl.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: Some(color),
+                wavy: false,
+            });
+            has_style = true;
+            let domain = mime_reader::extract_safe_http_domain(href)
+                .unwrap_or_else(|| "link".to_string());
+            links.push((range.clone(), href.clone(), domain));
+        } else if let Some(c) = sp.color_rgb {
+            hl.color = Some(adapt_email_color(c, is_dark, p));
+            has_style = true;
+        }
+
+        if sp.bold {
+            hl.font_weight = Some(FontWeight::SEMIBOLD);
+            has_style = true;
+        }
+        if sp.italic {
+            hl.font_style = Some(FontStyle::Italic);
+            has_style = true;
+        }
+        if sp.underline && hl.underline.is_none() {
+            hl.underline = Some(UnderlineStyle {
+                thickness: px(1.0),
+                color: hl.color,
+                wavy: false,
+            });
+            has_style = true;
+        }
+        if sp.strikethrough {
+            hl.strikethrough = Some(StrikethroughStyle {
+                thickness: px(1.0),
+                color: hl.color,
+            });
+            has_style = true;
+        }
+        if sp.code {
+            hl.background_color = Some(p.bg_field.into());
+            has_style = true;
+        }
+
+        if has_style {
+            highlights.push((range, hl));
+        }
+    }
+
+    (full, highlights, links)
 }
