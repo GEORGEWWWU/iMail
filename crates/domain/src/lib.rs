@@ -326,6 +326,10 @@ pub struct AppSettings {
     pub notification_sound_volume: u8,
     #[serde(default = "default_sound_id")]
     pub notification_sound_id: String,
+    #[serde(default = "default_true")]
+    pub desktop_notification_enabled: bool,
+    #[serde(default = "default_true")]
+    pub desktop_notification_sound_enabled: bool,
 }
 
 impl Default for AppSettings {
@@ -343,6 +347,8 @@ impl Default for AppSettings {
             notification_sound_enabled: true,
             notification_sound_volume: 50,
             notification_sound_id: default_sound_id(),
+            desktop_notification_enabled: true,
+            desktop_notification_sound_enabled: true,
         }
     }
 }

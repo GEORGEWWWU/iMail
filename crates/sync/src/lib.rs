@@ -260,6 +260,7 @@ pub async fn test_imap_connection(
 #[derive(Debug, Clone)]
 pub struct NewMailNotice {
     pub msg_id: String,
+    pub provider: ProviderKind,
     pub account_email: String,
     pub from_name: String,
     pub from_addr: String,
@@ -497,6 +498,7 @@ where
         if was_newly_inserted && !is_read && had_prior_sync && account.notifications_enabled {
             new_notices.push(NewMailNotice {
                 msg_id: internal_id,
+                provider: account.provider,
                 account_email: account.email.clone(),
                 from_name: parsed.from_name,
                 from_addr: parsed.from_addr,

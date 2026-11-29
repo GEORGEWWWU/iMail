@@ -377,6 +377,7 @@ pub async fn sync_graph_inbox(
         if was_newly_inserted && !detail.summary.is_read && had_prior_sync && account.notifications_enabled {
             new_notices.push(NewMailNotice {
                 msg_id: detail.summary.id,
+                provider: account.provider,
                 account_email: account.email.clone(),
                 from_name: detail.summary.from_name,
                 from_addr: detail.summary.from_addr,

@@ -747,6 +747,504 @@ pub fn popup_origin_near_cursor(width_logical: f32, height_logical: f32, scale_f
     }
 }
 
+/// Physical & logical placement rectangle for a desktop notification card canvas
+/// anchored cleanly inside the primary monitor's bottom-right work area.
+#[derive(Debug, Clone, Copy)]
+pub struct DesktopNotifPlacement {
+    pub logical_x: f32,
+    pub logical_y: f32,
+    pub logical_w: f32,
+    pub logical_h: f32,
+    pub phys_x: i32,
+    pub phys_y: i32,
+    pub phys_w: i32,
+    pub phys_h: i32,
+    pub scale: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FullscreenGuardState {
+    /// Normal desktop or regular maximized window (even when Windows DND/Focus Assist is active).
+    /// Safe to float the notification card in the `HWND_TOPMOST` band without stealing focus.
+    NormalDesktop,
+    /// An exclusive D3D fullscreen game, borderless fullscreen app/video, or presentation slideshow
+    /// is active on the primary monitor. Never compete for `HWND_TOPMOST`!
+    FullscreenActive {
+        foreground_hwnd: Option<isize>,
+        exclusive_d3d: bool,
+    },
+}
+
+fn is_windows_shell_class(class_name: &str) -> bool {
+    matches!(
+        class_name,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+/// Pure classifier determining whether a foreground window covering the primary monitor
+/// is a real fullscreen application (borderless fullscreen game / F11 video / slideshow)
+/// rather than the desktop shell or a normal maximized window with an auto-hide taskbar.
+fn classify_fullscreen_window(
+    win_rect: [i32; 4],
+    monitor_rect: [i32; 4],
+    work_rect: [i32; 4],
+    style_bits: u32,
+    is_zoomed: bool,
+    quns_fullscreen: bool,
+    is_shell_class: bool,
+) -> bool {
+    if is_shell_class {
+        return false;
+    }
+
+    let covers_monitor = win_rect[0] <= monitor_rect[0] + 2
+        && win_rect[1] <= monitor_rect[1] + 2
+        && win_rect[2] >= monitor_rect[2] - 2
+        && win_rect[3] >= monitor_rect[3] - 2;
+
+    if !covers_monitor {
+        return false;
+    }
+
+    if quns_fullscreen {
+        return true;
+    }
+
+    // Disambiguate normal maximized windows when the Windows taskbar is set to auto-hide
+    // (in which case rcWork ~= rcMonitor, but the window still carries WS_CAPTION | WS_THICKFRAME).
+    const WS_CAPTION_BITS: u32 = 0x00C0_0000;
+    const WS_THICKFRAME_BITS: u32 = 0x0004_0000;
+    let has_standard_frame =
+        (style_bits & WS_CAPTION_BITS) == WS_CAPTION_BITS && (style_bits & WS_THICKFRAME_BITS) != 0;
+    let work_nearly_full = (monitor_rect[0] - work_rect[0]).abs() <= 4
+        && (monitor_rect[1] - work_rect[1]).abs() <= 4
+        && (monitor_rect[2] - work_rect[2]).abs() <= 4
+        && (monitor_rect[3] - work_rect[3]).abs() <= 4;
+
+    if is_zoomed && has_standard_frame && work_nearly_full {
+        return false;
+    }
+
+    true
+}
+
+/// Computes pixel-exact placement for a desktop notification slot (`0` = bottom-most, growing upward)
+/// on the primary monitor's work area, respecting taskbar bounds and exact monitor DPI.
+pub fn desktop_notification_slot_placement(
+    slot: usize,
+    canvas_w_logical: f32,
+    canvas_h_logical: f32,
+    slot_stride_logical: f32,
+) -> DesktopNotifPlacement {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{POINT, RECT};
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        };
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+        let mut work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let mut scale = 1.0_f32;
+
+        unsafe {
+            let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            if !hmon.0.is_null() {
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                    work = mi.rcWork;
+                }
+                let mut dpi_x: u32 = 96;
+                let mut dpi_y: u32 = 96;
+                if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+                    && dpi_x >= 72
+                {
+                    scale = dpi_x as f32 / 96.0;
+                }
+            }
+        }
+
+        let phys_w = (canvas_w_logical * scale).round() as i32;
+        let phys_h = (canvas_h_logical * scale).round() as i32;
+        let stride_phys = (slot as f32 * slot_stride_logical * scale).round() as i32;
+
+        let phys_x = (work.right - phys_w).max(work.left);
+        let phys_y = (work.bottom - phys_h - stride_phys).max(work.top);
+
+        return DesktopNotifPlacement {
+            logical_x: phys_x as f32 / scale,
+            logical_y: phys_y as f32 / scale,
+            logical_w: canvas_w_logical,
+            logical_h: canvas_h_logical,
+            phys_x,
+            phys_y,
+            phys_w,
+            phys_h,
+            scale,
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        DesktopNotifPlacement {
+            logical_x: 1520.0,
+            logical_y: 900.0 - slot as f32 * slot_stride_logical,
+            logical_w: canvas_w_logical,
+            logical_h: canvas_h_logical,
+            phys_x: 1520,
+            phys_y: (900.0 - slot as f32 * slot_stride_logical) as i32,
+            phys_w: canvas_w_logical as i32,
+            phys_h: canvas_h_logical as i32,
+            scale: 1.0,
+        }
+    }
+}
+
+/// Detects whether an exclusive Direct3D fullscreen game, borderless fullscreen app/video,
+/// or presentation mode is currently active on the primary monitor.
+///
+/// Explicitly **ignores** Windows Focus Assist / Do Not Disturb (`QUNS_QUIET_TIME`) and
+/// Windows notification permissions so iMail desktop notifications still display whenever enabled.
+pub fn detect_fullscreen_on_primary_monitor() -> FullscreenGuardState {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, POINT, RECT};
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+        };
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+            MonitorFromPoint, MonitorFromWindow,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        use windows::Win32::UI::Shell::{
+            QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+            SHQueryUserNotificationState,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+        };
+
+        unsafe {
+            let fg: HWND = GetForegroundWindow();
+            let fg_raw = if fg.0.is_null() {
+                None
+            } else {
+                Some(fg.0 as isize)
+            };
+
+            let mut quns_busy = false;
+            if let Ok(state) = SHQueryUserNotificationState() {
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                    // Exclusive D3D fullscreen swapchain: NEVER compete with HWND_TOPMOST or
+                    // risk minimizing the game back to the desktop.
+                    return FullscreenGuardState::FullscreenActive {
+                        foreground_hwnd: fg_raw,
+                        exclusive_d3d: true,
+                    };
+                }
+                if state == QUNS_BUSY || state == QUNS_PRESENTATION_MODE {
+                    quns_busy = true;
+                }
+                // Note: QUNS_QUIET_TIME (Focus Assist / Do Not Disturb) is deliberately ignored!
+            }
+
+            if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+                return FullscreenGuardState::NormalDesktop;
+            }
+
+            let mut fg_pid: u32 = 0;
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid));
+            if fg_pid == GetCurrentProcessId() {
+                return FullscreenGuardState::NormalDesktop;
+            }
+
+            let mut cloaked: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                fg,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut u32 as *mut _,
+                std::mem::size_of::<u32>() as u32,
+            );
+            if cloaked != 0 {
+                return FullscreenGuardState::NormalDesktop;
+            }
+
+            let primary_mon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let fg_mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if primary_mon.0.is_null() || fg_mon != primary_mon {
+                return FullscreenGuardState::NormalDesktop;
+            }
+
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(primary_mon, &mut mi).as_bool() {
+                return FullscreenGuardState::NormalDesktop;
+            }
+
+            let mut rect = RECT::default();
+            if DwmGetWindowAttribute(
+                fg,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut rect as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_err()
+            {
+                if GetWindowRect(fg, &mut rect).is_err() {
+                    return FullscreenGuardState::NormalDesktop;
+                }
+            }
+
+            let mut class_buf = [0u16; 128];
+            let class_len = GetClassNameW(fg, &mut class_buf) as usize;
+            let class_name = String::from_utf16_lossy(&class_buf[..class_len]);
+
+            let style_bits = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+            let is_zoomed = IsZoomed(fg).as_bool();
+
+            if classify_fullscreen_window(
+                [rect.left, rect.top, rect.right, rect.bottom],
+                [
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                ],
+                [
+                    mi.rcWork.left,
+                    mi.rcWork.top,
+                    mi.rcWork.right,
+                    mi.rcWork.bottom,
+                ],
+                style_bits,
+                is_zoomed,
+                quns_busy,
+                is_windows_shell_class(&class_name),
+            ) {
+                return FullscreenGuardState::FullscreenActive {
+                    foreground_hwnd: fg_raw,
+                    exclusive_d3d: false,
+                };
+            }
+        }
+        FullscreenGuardState::NormalDesktop
+    }
+    #[cfg(not(windows))]
+    {
+        FullscreenGuardState::NormalDesktop
+    }
+}
+
+/// Applies non-activating overlay styles, disables extraneous Windows 11 DWM frame/corners on the
+/// transparent DirectComposition canvas, positions the notification card cleanly, and reveals it
+/// WITHOUT stealing focus or competing with fullscreen apps.
+///
+/// Returns `true` if the window is currently placed in the `HWND_TOPMOST` band.
+pub fn configure_and_show_desktop_notification_hwnd(
+    hwnd_raw: isize,
+    placement: DesktopNotifPlacement,
+) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
+            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
+            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_SHOWWINDOW, SetWindowLongPtrW,
+            SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        };
+
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let guard = detect_fullscreen_on_primary_monitor();
+
+        unsafe {
+            // Keep our transparent DirectComposition canvas free of OS borders or corner clipping
+            // so GPUI renders crisp custom rounded corners and soft multi-layer GPU drop shadows.
+            let corner_pref = DWMWCP_DONOTROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_pref as *const _ as *const _,
+                std::mem::size_of_val(&corner_pref) as u32,
+            );
+            let border_none = DWMWA_COLOR_NONE;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_none as *const _ as *const _,
+                std::mem::size_of_val(&border_none) as u32,
+            );
+
+            let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            ex |= (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;
+
+            match guard {
+                FullscreenGuardState::NormalDesktop => {
+                    ex |= WS_EX_TOPMOST.0 as isize;
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_TOPMOST,
+                        placement.phys_x,
+                        placement.phys_y,
+                        placement.phys_w,
+                        placement.phys_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+                    true
+                }
+                FullscreenGuardState::FullscreenActive {
+                    foreground_hwnd,
+                    exclusive_d3d,
+                } => {
+                    // Never compete for HWND_TOPMOST against an active fullscreen app:
+                    // first drop out of topmost while still hidden, then place strictly behind
+                    // the fullscreen window without activating.
+                    ex &= !(WS_EX_TOPMOST.0 as isize);
+                    let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        HWND_NOTOPMOST,
+                        placement.phys_x,
+                        placement.phys_y,
+                        placement.phys_w,
+                        placement.phys_h,
+                        SWP_NOACTIVATE | SWP_NOREDRAW | SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                    );
+
+                    let insert_after = if !exclusive_d3d {
+                        if let Some(fg_raw) = foreground_hwnd {
+                            let fg = HWND(fg_raw as *mut _);
+                            let fg_ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+                            if (fg_ex & WS_EX_TOPMOST.0 as isize) == 0 {
+                                fg
+                            } else {
+                                HWND_NOTOPMOST
+                            }
+                        } else {
+                            HWND_NOTOPMOST
+                        }
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+
+                    let _ = SetWindowPos(
+                        hwnd,
+                        insert_after,
+                        placement.phys_x,
+                        placement.phys_y,
+                        placement.phys_w,
+                        placement.phys_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER,
+                    );
+                    false
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, placement);
+        true
+    }
+}
+
+/// Lightweight dynamic fullscreen Z-order guard called periodically while a card is visible.
+/// Immediately demotes from `HWND_TOPMOST` if the user enters a fullscreen app mid-notification,
+/// and promotes cleanly back if they leave fullscreen.
+pub fn sync_desktop_notification_zorder(hwnd_raw: isize, currently_topmost: bool) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST,
+        };
+
+        let hwnd = HWND(hwnd_raw as *mut _);
+        match detect_fullscreen_on_primary_monitor() {
+            FullscreenGuardState::NormalDesktop => {
+                if !currently_topmost {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                        );
+                    }
+                }
+                true
+            }
+            FullscreenGuardState::FullscreenActive {
+                foreground_hwnd,
+                exclusive_d3d,
+            } => {
+                if currently_topmost {
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_NOTOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                        );
+                        if !exclusive_d3d {
+                            if let Some(fg_raw) = foreground_hwnd {
+                                let fg = HWND(fg_raw as *mut _);
+                                let fg_ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+                                if (fg_ex & WS_EX_TOPMOST.0 as isize) == 0 {
+                                    let _ = SetWindowPos(
+                                        hwnd,
+                                        fg,
+                                        0,
+                                        0,
+                                        0,
+                                        0,
+                                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                false
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd_raw;
+        currently_topmost
+    }
+}
+
 #[cfg(windows)]
 pub struct SystemTrayHandle {
     _tray: tray_icon::TrayIcon,
@@ -940,5 +1438,69 @@ mod tests {
             assert!(parsed.sample_rate >= 16_000);
             assert!(parsed.pcm_bytes.len() > 4000);
         }
+    }
+
+    #[test]
+    fn fullscreen_classifier_distinguishes_desktop_maximized_and_fullscreen() {
+        let mon = [0, 0, 1920, 1080];
+        let work_normal = [0, 0, 1920, 1032];
+        let work_autohide = [0, 0, 1920, 1078];
+        let framed_style = 0x00C0_0000 | 0x0004_0000;
+        let borderless_style = 0x8000_0000;
+
+        // 1. Desktop / taskbar shell windows covering full monitor are NEVER fullscreen apps.
+        assert!(!classify_fullscreen_window(
+            mon,
+            mon,
+            work_normal,
+            borderless_style,
+            false,
+            false,
+            true
+        ));
+
+        // 2. Normal maximized app (stops above taskbar) is NOT fullscreen.
+        assert!(!classify_fullscreen_window(
+            work_normal,
+            mon,
+            work_normal,
+            framed_style,
+            true,
+            false,
+            false
+        ));
+
+        // 3. Normal maximized app with auto-hide taskbar (has caption + thickframe + zoomed) is NOT fullscreen.
+        assert!(!classify_fullscreen_window(
+            mon,
+            mon,
+            work_autohide,
+            framed_style,
+            true,
+            false,
+            false
+        ));
+
+        // 4. Borderless fullscreen game or F11 video player covering entire monitor IS fullscreen.
+        assert!(classify_fullscreen_window(
+            mon,
+            mon,
+            work_normal,
+            borderless_style,
+            false,
+            false,
+            false
+        ));
+
+        // 5. Fullscreen slideshow / QUNS_BUSY covering monitor IS fullscreen even with caption bits.
+        assert!(classify_fullscreen_window(
+            mon,
+            mon,
+            work_autohide,
+            framed_style,
+            true,
+            true,
+            false
+        ));
     }
 }

@@ -1,5 +1,9 @@
 use crate::i18n::strings;
 use crate::ui::components::*;
+use crate::ui::desktop_notification::{
+    DesktopNotificationCard, DesktopNotificationPayload, NOTIF_CANVAS_H, NOTIF_CANVAS_W,
+    NOTIF_SLOT_STRIDE,
+};
 use crate::ui::theme::{Palette, lucide_icon};
 use domain::*;
 use gpui_kit::assets::IconName;
@@ -354,6 +358,9 @@ impl Render for TrayMenuPopup {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.quit_flag.store(true, Ordering::Relaxed);
                         this.sync_manager.shutdown();
+                        let _ = this.main_app.update(cx, |app, cx| {
+                            app.close_all_desktop_notifications(cx);
+                        });
                         window.remove_window();
                         cx.quit();
                     })),
@@ -383,6 +390,8 @@ pub struct IMailApp {
     hwnd: Option<isize>,
     scale_factor: f32,
     tray_menu_window: Option<AnyWindowHandle>,
+    desktop_notif_slots: [Option<(u64, AnyWindowHandle)>; 3],
+    desktop_notif_seq: u64,
     minimize_to_tray_flag: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
 
@@ -589,7 +598,12 @@ impl IMailApp {
                         }
                         this.reload_all();
                         if !incoming_notices.is_empty() {
-                            if this.settings.notification_sound_enabled
+                            // Shared official notification sound (plays once per incoming batch).
+                            // Triggered if either the global/Toast sound or Desktop Card sound is enabled.
+                            let play_for_toast = this.settings.notification_sound_enabled;
+                            let play_for_desktop = this.settings.desktop_notification_enabled
+                                && this.settings.desktop_notification_sound_enabled;
+                            if (play_for_toast || play_for_desktop)
                                 && this.settings.notification_sound_volume > 0
                             {
                                 platform_windows::play_notification_sound(
@@ -597,16 +611,35 @@ impl IMailApp {
                                     this.settings.notification_sound_volume,
                                 );
                             }
-                            if this.settings.notifications_enabled {
-                                for notice in incoming_notices.iter().take(3) {
-                                    platform_windows::show_mail_toast_notification(
-                                        &notice.msg_id,
-                                        &notice.from_name,
-                                        &notice.subject,
-                                        &notice.snippet,
-                                        notice.avatar_path.as_deref(),
-                                    );
-                                }
+
+                            // 1. Native Windows Toast is always enabled and independent of desktop cards.
+                            for notice in incoming_notices.iter().take(3) {
+                                platform_windows::show_mail_toast_notification(
+                                    &notice.msg_id,
+                                    &notice.from_name,
+                                    &notice.subject,
+                                    &notice.snippet,
+                                    notice.avatar_path.as_deref(),
+                                );
+                            }
+
+                            // 2. iMail GPU Desktop Notification Cards (ignores system DND & notification limits).
+                            if this.settings.desktop_notification_enabled {
+                                let batch: Vec<DesktopNotificationPayload> = incoming_notices
+                                    .iter()
+                                    .take(3)
+                                    .map(|notice| DesktopNotificationPayload {
+                                        msg_id: Some(notice.msg_id.clone()),
+                                        provider: notice.provider,
+                                        account_email: notice.account_email.clone(),
+                                        from_name: notice.from_name.clone(),
+                                        from_addr: notice.from_addr.clone(),
+                                        subject: notice.subject.clone(),
+                                        snippet: notice.snippet.clone(),
+                                        avatar_path: notice.avatar_path.clone(),
+                                    })
+                                    .collect();
+                                this.enqueue_desktop_notifications(batch, cx);
                             }
                         }
                         cx.notify();
@@ -703,6 +736,8 @@ impl IMailApp {
             hwnd,
             scale_factor: window.scale_factor(),
             tray_menu_window: None,
+            desktop_notif_slots: [None, None, None],
+            desktop_notif_seq: 0,
             minimize_to_tray_flag,
             quit_flag,
             settings,
@@ -795,6 +830,211 @@ impl IMailApp {
         self.reader_doc_epoch = self.reader_doc_epoch.wrapping_add(1);
         self.reader_context_menu = None;
         self.reader_scroll.reset_to_top();
+    }
+
+    pub(crate) fn current_theme_mode(&self) -> ThemeMode {
+        self.settings.theme
+    }
+
+    pub(crate) fn current_locale(&self) -> Locale {
+        self.settings.locale
+    }
+
+    pub(crate) fn open_message_from_notification(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        self.open_message_by_id(msg_id);
+        cx.notify();
+    }
+
+    pub(crate) fn release_desktop_notification_slot(&mut self, slot: usize, card_id: u64) {
+        if let Some(entry) = self.desktop_notif_slots.get_mut(slot) {
+            if entry.map(|(id, _)| id) == Some(card_id) {
+                *entry = None;
+            }
+        }
+    }
+
+    pub(crate) fn close_all_desktop_notifications(&mut self, cx: &mut Context<Self>) {
+        for slot in &mut self.desktop_notif_slots {
+            if let Some((_, handle)) = slot.take() {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+        }
+    }
+
+    fn enqueue_desktop_notifications(
+        &mut self,
+        payloads: Vec<DesktopNotificationPayload>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut iter = payloads.into_iter();
+        if let Some(first) = iter.next() {
+            self.spawn_desktop_notification_card(first, cx);
+        }
+        let rest: Vec<DesktopNotificationPayload> = iter.collect();
+        if !rest.is_empty() {
+            // Subtle 90ms cascade when multiple emails arrive in the same sync batch
+            cx.spawn(async move |this, cx| {
+                for payload in rest {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(90))
+                        .await;
+                    let ok = this
+                        .update(cx, |this, cx| {
+                            this.spawn_desktop_notification_card(payload, cx);
+                        })
+                        .is_ok();
+                    if !ok {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    fn spawn_desktop_notification_card(
+        &mut self,
+        payload: DesktopNotificationPayload,
+        cx: &mut Context<Self>,
+    ) {
+        // Choose lowest free slot (0 = bottom-right, growing upward); if full, evict oldest card.
+        let slot = self
+            .desktop_notif_slots
+            .iter()
+            .position(|entry| entry.is_none())
+            .unwrap_or_else(|| {
+                self.desktop_notif_slots
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, entry)| entry.map(|(id, _)| id).unwrap_or(u64::MAX))
+                    .map(|(idx, _)| idx)
+                    .unwrap_or(0)
+            });
+
+        if let Some((_, old_handle)) = self.desktop_notif_slots[slot].take() {
+            let _ = old_handle.update(cx, |_, window, _| {
+                window.remove_window();
+            });
+        }
+
+        self.desktop_notif_seq = self.desktop_notif_seq.wrapping_add(1);
+        let card_id = self.desktop_notif_seq;
+
+        let placement = platform_windows::desktop_notification_slot_placement(
+            slot,
+            NOTIF_CANVAS_W,
+            NOTIF_CANVAS_H,
+            NOTIF_SLOT_STRIDE,
+        );
+        let bounds = Bounds::new(
+            point(px(placement.logical_x), px(placement.logical_y)),
+            size(px(placement.logical_w), px(placement.logical_h)),
+        );
+
+        let theme_mode = self.settings.theme;
+        let locale = self.settings.locale;
+        let main_app = cx.entity().downgrade();
+        let main_hwnd = self.hwnd;
+
+        if let Ok(handle) = cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                kind: WindowKind::PopUp,
+                window_background: WindowBackgroundAppearance::Transparent,
+                is_resizable: false,
+                is_minimizable: false,
+                is_movable: false,
+                focus: false,
+                show: false,
+                titlebar: Some(TitlebarOptions {
+                    title: None,
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let mut self_hwnd = None;
+                let mut initially_topmost = true;
+                if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                    if let raw_window_handle::RawWindowHandle::Win32(h) = raw.as_raw() {
+                        let raw_hwnd = h.hwnd.get();
+                        self_hwnd = Some(raw_hwnd);
+                        initially_topmost =
+                            platform_windows::configure_and_show_desktop_notification_hwnd(
+                                raw_hwnd,
+                                placement,
+                            );
+                    }
+                }
+                cx.new(|cx| {
+                    DesktopNotificationCard::new(
+                        slot,
+                        card_id,
+                        payload,
+                        theme_mode,
+                        locale,
+                        main_app,
+                        main_hwnd,
+                        self_hwnd,
+                        initially_topmost,
+                        window,
+                        cx,
+                    )
+                })
+            },
+        ) {
+            self.desktop_notif_slots[slot] = Some((card_id, handle.into()));
+        }
+    }
+
+    fn preview_desktop_notification_card(&mut self, cx: &mut Context<Self>) {
+        let zh = self.settings.locale == Locale::ZhCn;
+        let provider = self
+            .accounts
+            .first()
+            .map(|a| a.provider)
+            .unwrap_or(ProviderKind::Outlook);
+        let account_email = self
+            .accounts
+            .first()
+            .map(|a| a.email.clone())
+            .unwrap_or_else(|| "imail@example.com".to_string());
+
+        let payload = DesktopNotificationPayload {
+            msg_id: self.messages.first().map(|m| m.id.clone()),
+            provider,
+            account_email,
+            from_name: if zh {
+                "iMail 桌面通知".to_string()
+            } else {
+                "iMail Desktop Card".to_string()
+            },
+            from_addr: "notice@imail.app".to_string(),
+            subject: if zh {
+                "实时新邮件桌面通知预览".to_string()
+            } else {
+                "Live Desktop Notification Card Preview".to_string()
+            },
+            snippet: if zh {
+                "忽略系统免打扰与权限限制，自动避让全屏应用，停留 5 秒并支持悬停暂停与点击直达阅读。".to_string()
+            } else {
+                "Bypasses system DND, yields to fullscreen apps, holds for 5s with hover-pause and click-to-open.".to_string()
+            },
+            avatar_path: None,
+        };
+
+        if self.settings.desktop_notification_sound_enabled
+            && self.settings.notification_sound_volume > 0
+        {
+            platform_windows::play_notification_sound(
+                &self.settings.notification_sound_id,
+                self.settings.notification_sound_volume,
+            );
+        }
+        self.spawn_desktop_notification_card(payload, cx);
     }
 
     fn close_tray_menu_if_open(&mut self, cx: &mut Context<Self>) {
@@ -4324,6 +4564,163 @@ impl IMailApp {
                                                     ),
                                             ),
                                     )
+                                    // Section 3.4: Desktop Notification Card (Independent from Windows Toast)
+                                    .child({
+                                        let card_on = self.settings.desktop_notification_enabled;
+                                        let card_sound_on =
+                                            self.settings.desktop_notification_sound_enabled;
+                                        div()
+                                            .px(px(16.0))
+                                            .py(px(14.0))
+                                            .rounded(px(12.0))
+                                            .bg(p.bg_subtle)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(12.0))
+                                            // Row 1: Main toggle + Preview button
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_primary)
+                                                                    .child(if zh {
+                                                                        "桌面通知卡片"
+                                                                    } else {
+                                                                        "Desktop Notification Card"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(p.text_muted)
+                                                                    .child(if zh {
+                                                                        "忽略系统免打扰与通知权限，收到邮件时在右下角弹出（独立于系统 Toast，自动避让全屏应用）"
+                                                                    } else {
+                                                                        "Pops up in bottom-right ignoring system DND & limits (independent of Windows Toast, yields to fullscreen apps)"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                div()
+                                                                    .id("btn-preview-desktop-notif")
+                                                                    .px(px(9.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(6.0))
+                                                                    .bg(p.bg_field)
+                                                                    .hover(|st| st.bg(p.bg_hover))
+                                                                    .active(|st| st.bg(p.bg_selected))
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_primary)
+                                                                    .cursor_pointer()
+                                                                    .child(if zh { "预览" } else { "Preview" })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.preview_desktop_notification_card(cx);
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                Self::render_flat_switch(
+                                                                    "toggle-desktop-notif",
+                                                                    card_on,
+                                                                    p,
+                                                                )
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        let next = !this
+                                                                            .settings
+                                                                            .desktop_notification_enabled;
+                                                                        this.settings
+                                                                            .desktop_notification_enabled =
+                                                                            next;
+                                                                        let _ = this
+                                                                            .db
+                                                                            .save_settings(
+                                                                                &this.settings,
+                                                                            );
+                                                                        if !next {
+                                                                            this.close_all_desktop_notifications(cx);
+                                                                        }
+                                                                        cx.notify();
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    ),
+                                            )
+                                            // Row 2: Shared notification sound toggle for Desktop Card
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .opacity(if card_on { 1.0 } else { 0.45 })
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_primary)
+                                                                    .child(if zh {
+                                                                        "桌面通知播放提示音"
+                                                                    } else {
+                                                                        "Play Alert Sound with Card"
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(p.text_muted)
+                                                                    .child(if zh {
+                                                                        "与系统 Toast 共用下方已选的新邮件提示音与音量"
+                                                                    } else {
+                                                                        "Shares the selected alert sound & volume below with Windows Toast"
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Self::render_flat_switch(
+                                                            "toggle-desktop-notif-sound",
+                                                            card_sound_on,
+                                                            p,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let next = !this
+                                                                .settings
+                                                                .desktop_notification_sound_enabled;
+                                                            this.settings
+                                                                .desktop_notification_sound_enabled =
+                                                                next;
+                                                            let _ = this
+                                                                .db
+                                                                .save_settings(&this.settings);
+                                                            cx.notify();
+                                                        })),
+                                                    ),
+                                            )
+                                    })
                                     // Section 3.5: Global New Mail Notification Sound
                                     .child({
                                         let sound_on = self.settings.notification_sound_enabled;
