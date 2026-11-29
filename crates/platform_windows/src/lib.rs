@@ -1064,23 +1064,59 @@ pub fn configure_and_show_desktop_notification_hwnd(
 ) -> bool {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::HWND;
+        use windows::Win32::Foundation::{BOOL, HWND};
         use windows::Win32::Graphics::Dwm::{
-            DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE,
-            DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DwmSetWindowAttribute,
         };
+        use windows::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
         use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST, SWP_FRAMECHANGED,
-            SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_SHOWWINDOW, SetWindowLongPtrW,
-            SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongPtrW, HWND_NOTOPMOST, HWND_TOPMOST,
+            SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOREDRAW, SWP_SHOWWINDOW,
+            SetWindowLongPtrW, SetWindowPos, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
         };
+        use windows::core::PCSTR;
+
+        #[repr(C)]
+        struct AccentPolicy {
+            accent_state: u32,
+            accent_flags: u32,
+            gradient_color: u32,
+            animation_id: u32,
+        }
+
+        #[repr(C)]
+        struct WindowCompositionAttribData {
+            attrib: u32,
+            pv_data: *mut std::ffi::c_void,
+            cb_data: usize,
+        }
 
         let hwnd = HWND(hwnd_raw as *mut _);
         let guard = detect_fullscreen_on_primary_monitor();
 
         unsafe {
-            // Keep our transparent DirectComposition canvas free of OS borders or corner clipping
-            // so GPUI renders crisp custom rounded corners and soft multi-layer GPU drop shadows.
+            // 1. Disable DWM non-client rendering, transitions, border, and auto-rounding.
+            // GPUI's DirectComposition swapchain (`DXGI_ALPHA_MODE_PREMULTIPLIED`) provides pure
+            // per-pixel alpha transparency; disabling DWM NC rendering + resetting WCA_ACCENT_POLICY
+            // to ACCENT_DISABLED eliminates the faint rectangular container outline Windows 11
+            // otherwise draws around `ACCENT_ENABLE_TRANSPARENTGRADIENT` popups.
+            let ncrp = DWMNCRP_DISABLED.0 as u32;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                &ncrp as *const _ as *const _,
+                std::mem::size_of_val(&ncrp) as u32,
+            );
+            let disable_transitions = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                &disable_transitions as *const _ as *const _,
+                std::mem::size_of_val(&disable_transitions) as u32,
+            );
             let corner_pref = DWMWCP_DONOTROUND;
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -1095,6 +1131,35 @@ pub fn configure_and_show_desktop_notification_hwnd(
                 &border_none as *const _ as *const _,
                 std::mem::size_of_val(&border_none) as u32,
             );
+
+            // Reset SetWindowCompositionAttribute accent policy to ACCENT_DISABLED (0) with flags=0
+            // so DWM does NOT draw any translucent box or rectangular border around the canvas.
+            if let Ok(user32) = GetModuleHandleA(PCSTR(b"user32.dll\0".as_ptr())) {
+                if let Some(proc_fn) =
+                    GetProcAddress(user32, PCSTR(b"SetWindowCompositionAttribute\0".as_ptr()))
+                {
+                    type SetWcaFn =
+                        unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> BOOL;
+                    let set_wca: SetWcaFn = std::mem::transmute(proc_fn);
+                    let accent = AccentPolicy {
+                        accent_state: 0, // ACCENT_DISABLED
+                        accent_flags: 0,
+                        gradient_color: 0,
+                        animation_id: 0,
+                    };
+                    let mut data = WindowCompositionAttribData {
+                        attrib: 0x13, // WCA_ACCENT_POLICY
+                        pv_data: &accent as *const _ as *mut _,
+                        cb_data: std::mem::size_of::<AccentPolicy>(),
+                    };
+                    let _ = set_wca(hwnd, &mut data);
+                }
+            }
+
+            // Convert from WS_OVERLAPPED (0x0, which still receives Windows 11 DWM 1px frame &
+            // outer drop shadow) to pure frameless WS_POPUP so zero OS chrome wraps our canvas.
+            let popup_style = (WS_POPUP.0 | WS_CLIPSIBLINGS.0 | WS_CLIPCHILDREN.0) as isize;
+            let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, popup_style);
 
             let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             ex |= (WS_EX_NOACTIVATE.0 | WS_EX_TOOLWINDOW.0) as isize;

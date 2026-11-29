@@ -44,7 +44,7 @@ fn decode_locale(v: u8) -> Locale {
 }
 
 pub const NOTIF_CARD_W: f32 = 348.0;
-pub const NOTIF_CARD_H: f32 = 102.0;
+pub const NOTIF_CARD_H: f32 = 98.0;
 pub const NOTIF_PAD_LEFT: f32 = 18.0;
 pub const NOTIF_PAD_RIGHT: f32 = 16.0;
 pub const NOTIF_PAD_TOP: f32 = 8.0;
@@ -197,6 +197,7 @@ pub struct DesktopNotificationCard {
     main_hwnd: Option<isize>,
     is_topmost: Arc<AtomicBool>,
     phase: AnimPhase,
+    hold_timer_epoch: u64,
     hovered: bool,
     closed: bool,
 }
@@ -255,15 +256,41 @@ impl DesktopNotificationCard {
             phase: AnimPhase::Entering {
                 started_at: Instant::now(),
             },
+            hold_timer_epoch: 0,
             hovered: false,
             closed: false,
         }
+    }
+
+    fn arm_hold_dismiss_timer(&mut self, remaining_secs: f32, cx: &mut Context<Self>) {
+        self.hold_timer_epoch = self.hold_timer_epoch.wrapping_add(1);
+        let epoch = self.hold_timer_epoch;
+        let wait = Duration::from_secs_f32(remaining_secs.max(0.01));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hold_timer_epoch != epoch || this.hovered || this.closed {
+                    return;
+                }
+                if matches!(this.phase, AnimPhase::Holding { .. }) {
+                    this.phase = AnimPhase::Exiting {
+                        started_at: Instant::now(),
+                        start_alpha: 1.0,
+                        start_dx: 0.0,
+                        start_dy: 0.0,
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// Updates the initial topmost state and restarts the enter clock right after
     /// the HWND has been safely configured and revealed outside `App::open_window`.
     pub fn mark_revealed(&mut self, initially_topmost: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_topmost.store(initially_topmost, Ordering::Relaxed);
+        self.hold_timer_epoch = self.hold_timer_epoch.wrapping_add(1);
         self.phase = AnimPhase::Entering {
             started_at: Instant::now(),
         };
@@ -310,7 +337,7 @@ impl DesktopNotificationCard {
         });
     }
 
-    fn advance_animation(&mut self, now: Instant) -> (f32, f32, f32, f32, bool) {
+    fn advance_animation(&mut self, now: Instant, cx: &mut Context<Self>) -> (f32, f32, f32, bool) {
         match self.phase {
             AnimPhase::Entering { started_at } => {
                 let elapsed = now.saturating_duration_since(started_at).as_secs_f32();
@@ -319,10 +346,14 @@ impl DesktopNotificationCard {
                         accumulated_secs: 0.0,
                         last_tick: now,
                     };
-                    (1.0, 0.0, 0.0, 1.0, !self.hovered)
+                    if !self.hovered {
+                        self.arm_hold_dismiss_timer(HOLD_DURATION_SECS, cx);
+                    }
+                    // Static during 5s hold -> 0% GPU/CPU until dismiss timer fires!
+                    (1.0, 0.0, 0.0, false)
                 } else {
-                    let (a, dx, dy, rem) = sample_phase(self.phase, now, self.hovered);
-                    (a, dx, dy, rem, true)
+                    let (a, dx, dy, _) = sample_phase(self.phase, now, self.hovered);
+                    (a, dx, dy, true)
                 }
             }
             AnimPhase::Holding {
@@ -339,28 +370,26 @@ impl DesktopNotificationCard {
                         start_dx: 0.0,
                         start_dy: 0.0,
                     };
-                    (1.0, 0.0, 0.0, 0.0, true)
+                    (1.0, 0.0, 0.0, true)
                 } else {
                     self.phase = AnimPhase::Holding {
                         accumulated_secs,
                         last_tick: now,
                     };
-                    let remaining = (1.0 - accumulated_secs / HOLD_DURATION_SECS).clamp(0.0, 1.0);
-                    // Zero GPU/CPU redraws while paused on hover; uncapped FPS when counting down.
-                    (1.0, 0.0, 0.0, remaining, !self.hovered)
+                    (1.0, 0.0, 0.0, false)
                 }
             }
             AnimPhase::Exiting { started_at, .. } => {
                 let elapsed = now.saturating_duration_since(started_at).as_secs_f32();
                 if elapsed >= EXIT_DURATION_SECS {
                     self.phase = AnimPhase::Done;
-                    (0.0, EXIT_SLIDE_X, EXIT_SLIDE_Y, 0.0, false)
+                    (0.0, EXIT_SLIDE_X, EXIT_SLIDE_Y, false)
                 } else {
-                    let (a, dx, dy, rem) = sample_phase(self.phase, now, self.hovered);
-                    (a, dx, dy, rem, true)
+                    let (a, dx, dy, _) = sample_phase(self.phase, now, self.hovered);
+                    (a, dx, dy, true)
                 }
             }
-            AnimPhase::Done => (0.0, EXIT_SLIDE_X, EXIT_SLIDE_Y, 0.0, false),
+            AnimPhase::Done => (0.0, EXIT_SLIDE_X, EXIT_SLIDE_Y, false),
         }
     }
 }
@@ -368,7 +397,7 @@ impl DesktopNotificationCard {
 impl Render for DesktopNotificationCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let now = Instant::now();
-        let (alpha, dx, dy, hold_remaining, keep_animating) = self.advance_animation(now);
+        let (alpha, dx, dy, keep_animating) = self.advance_animation(now, cx);
 
         if self.phase == AnimPhase::Done {
             self.finish_and_close(window, cx);
@@ -498,9 +527,10 @@ impl Render for DesktopNotificationCard {
             .flex()
             .flex_col()
             .justify_between()
-            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+            .on_hover(cx.listener(|this, hovered: &bool, _window, cx| {
                 if this.hovered != *hovered {
                     let now = Instant::now();
+                    let mut resume_remaining: Option<f32> = None;
                     if let AnimPhase::Holding {
                         accumulated_secs,
                         last_tick,
@@ -517,10 +547,16 @@ impl Render for DesktopNotificationCard {
                             accumulated_secs: acc,
                             last_tick: now,
                         };
+                        if *hovered {
+                            // Cancel pending dismiss timer while hovered
+                            this.hold_timer_epoch = this.hold_timer_epoch.wrapping_add(1);
+                        } else {
+                            resume_remaining = Some((HOLD_DURATION_SECS - acc).max(0.05));
+                        }
                     }
                     this.hovered = *hovered;
-                    if !this.hovered {
-                        Self::schedule_next_frame(window, cx);
+                    if let Some(rem) = resume_remaining {
+                        this.arm_hold_dismiss_timer(rem, cx);
                     }
                     cx.notify();
                 }
@@ -537,14 +573,12 @@ impl Render for DesktopNotificationCard {
                 }
                 this.begin_exit(window, cx);
             }))
-            // Main body
+            // Main body (clean planar card without progress bar)
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
                     .px(px(14.0))
-                    .pt(px(11.0))
-                    .pb(px(9.0))
+                    .py(px(12.0))
                     .flex()
                     .items_start()
                     .gap(px(11.0))
@@ -653,24 +687,6 @@ impl Render for DesktopNotificationCard {
                                     .text_color(p.text_secondary)
                                     .child(snippet_display),
                             ),
-                    ),
-            )
-            // Subtle bottom 5s GPU countdown bar
-            .child(
-                div()
-                    .w_full()
-                    .h(px(2.5))
-                    .bg(p.bg_subtle)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(px(NOTIF_CARD_W * hold_remaining))
-                            .bg(if self.hovered {
-                                p.accent_green
-                            } else {
-                                p.accent_green_hover
-                            })
-                            .opacity(if self.hovered { 0.85 } else { 0.6 }),
                     ),
             );
 
