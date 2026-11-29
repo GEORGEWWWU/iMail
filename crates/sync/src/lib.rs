@@ -1,3 +1,6 @@
+pub mod oauth;
+pub mod proxy;
+
 use anyhow::{Context, Result, bail};
 use domain::*;
 use futures_util::StreamExt;
@@ -36,7 +39,7 @@ impl async_imap::Authenticator for XOAuth2Authenticator {
     }
 }
 
-fn build_tls_connector() -> Result<TlsConnector> {
+pub(crate) fn build_tls_connector() -> Result<TlsConnector> {
     let mut root_store = rustls::RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let config = rustls::ClientConfig::builder()
@@ -50,6 +53,44 @@ fn needs_imap_id(host: &str) -> bool {
     lower.contains("163.com") || lower.contains("126.com") || lower.contains("yeah.net")
 }
 
+async fn resolve_fresh_secret(
+    account: &Account,
+    creds: &CredentialStore,
+) -> Result<Option<StoredSecret>> {
+    let Some(mut secret) = creds.load(&account.credential_ref)? else {
+        return Ok(None);
+    };
+    if account.auth_kind == AuthKind::OAuth2XOAuth2 {
+        let needs_refresh = secret
+            .expires_at_ts
+            .map(|exp| exp <= chrono::Utc::now().timestamp() + 300)
+            .unwrap_or(false);
+        if needs_refresh {
+            if let (Some(rt), Some(cid)) = (
+                secret.refresh_token.as_deref().filter(|s| !s.is_empty()),
+                secret.oauth_client_id.as_deref().filter(|s| !s.is_empty()),
+            ) {
+                if let Ok(refreshed) = oauth::refresh_oauth_token(
+                    account.provider,
+                    cid,
+                    secret.oauth_client_secret.as_deref(),
+                    rt,
+                )
+                .await
+                {
+                    secret.secret = refreshed.access_token;
+                    if let Some(new_rt) = refreshed.refresh_token {
+                        secret.refresh_token = Some(new_rt);
+                    }
+                    secret.expires_at_ts = refreshed.expires_at_ts;
+                    let _ = creds.save(&account.credential_ref, &secret);
+                }
+            }
+        }
+    }
+    Ok(Some(secret))
+}
+
 async fn connect_imap_tls(
     server: &ServerConfig,
     email: &str,
@@ -59,11 +100,9 @@ async fn connect_imap_tls(
     if !server.use_tls {
         bail!("Refusing non-TLS IMAP connection; TLS certificate validation is mandatory.");
     }
-    let addr = format!("{}:{}", server.imap_host, server.imap_port);
-    let tcp = tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(&addr))
+    let tcp = proxy::connect_tcp(&server.imap_host, server.imap_port)
         .await
-        .context("IMAP TCP connection timed out")??;
-    let _ = tcp.set_nodelay(true);
+        .context("IMAP TCP connection failed")?;
 
     let connector = build_tls_connector()?;
     let server_name = ServerName::try_from(server.imap_host.clone())
@@ -148,6 +187,8 @@ pub async fn test_imap_connection(
         secret: secret_str.to_string(),
         refresh_token: None,
         expires_at_ts: None,
+        oauth_client_id: None,
+        oauth_client_secret: None,
     };
     let mut session = connect_imap_tls(server, email, auth_kind, &secret).await?;
     let mbox = examine_inbox(&mut session).await?;
@@ -490,7 +531,7 @@ pub async fn sync_account_inbox(
     db: &MailDatabase,
     creds: &CredentialStore,
 ) -> Result<(usize, Vec<NewMailNotice>)> {
-    let Some(secret) = creds.load(&account.credential_ref)? else {
+    let Some(secret) = resolve_fresh_secret(account, creds).await? else {
         db.update_account_sync_state(&account.id, &SyncState::AuthExpired)?;
         bail!("Missing encrypted credential for account {}", account.id);
     };
@@ -790,7 +831,7 @@ impl SyncManager {
                     _ = wait_for_stop(&mut stop_rx) => break,
                     result = async {
                         if connection.is_none() {
-                            let secret = creds.load(&account.credential_ref)?
+                            let secret = resolve_fresh_secret(&account, &creds).await?
                                 .ok_or(AuthenticationRejected)?;
                             let mut session = connect_imap_tls(
                                 &account.server, &account.email, account.auth_kind, &secret,

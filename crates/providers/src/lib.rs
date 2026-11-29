@@ -16,6 +16,7 @@ pub struct ProviderTemplate {
     pub imap_host: &'static str,
     pub imap_port: u16,
     pub auth_kind: AuthKind,
+    pub supported_auth_kinds: &'static [AuthKind],
     pub default_email_suffix: Option<&'static str>,
     pub email_placeholder_zh: &'static str,
     pub email_placeholder_en: &'static str,
@@ -39,7 +40,7 @@ static QQ_LINKS: &[ProviderActionLink] = &[
 
 static GMAIL_LINKS: &[ProviderActionLink] = &[
     ProviderActionLink {
-        label_zh: "前往 Google 账号生成「应用专用密码」",
+        label_zh: "前往 Google 账号生成 16 位「应用专用密码」",
         label_en: "Open Google App Passwords",
         url: "https://myaccount.google.com/apppasswords",
     },
@@ -52,9 +53,9 @@ static GMAIL_LINKS: &[ProviderActionLink] = &[
 
 static OUTLOOK_LINKS: &[ProviderActionLink] = &[
     ProviderActionLink {
-        label_zh: "前往 Microsoft 账号安全设置（应用密码 / 验证）",
-        label_en: "Open Microsoft Account Security",
-        url: "https://account.live.com/proofs/manage/additional",
+        label_zh: "在 Azure / Entra ID 创建桌面应用 OAuth Client ID",
+        label_en: "Register Desktop App in Azure / Entra ID",
+        url: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
     },
     ProviderActionLink {
         label_zh: "打开 Outlook 网页版 POP 与 IMAP 设置",
@@ -65,7 +66,7 @@ static OUTLOOK_LINKS: &[ProviderActionLink] = &[
 
 static NETEASE_LINKS: &[ProviderActionLink] = &[
     ProviderActionLink {
-        label_zh: "打开网易 163 邮箱（设置 → POP3/SMTP/IMAP 获取授权码）",
+        label_zh: "打开网易 163 邮箱（设置 → POP3/SMTP/IMAP 获取授权密码）",
         label_en: "Open NetEase 163 Mail Settings",
         url: "https://mail.163.com/",
     },
@@ -92,30 +93,40 @@ static CUSTOM_LINKS: &[ProviderActionLink] = &[
     },
 ];
 
+static AUTH_APP_AND_OAUTH: &[AuthKind] = &[AuthKind::AppPassword, AuthKind::OAuth2XOAuth2];
+static AUTH_OAUTH_ONLY: &[AuthKind] = &[AuthKind::OAuth2XOAuth2];
+static AUTH_CODE_ONLY: &[AuthKind] = &[AuthKind::ImapAuthCode];
+static AUTH_APP_ONLY: &[AuthKind] = &[AuthKind::AppPassword];
+
 pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
     match kind {
         ProviderKind::Gmail => ProviderTemplate {
             kind,
             imap_host: "imap.gmail.com",
             imap_port: 993,
-            auth_kind: AuthKind::OAuth2XOAuth2,
+            // Default to Google's official 16-char App Password (IMAP LOGIN) so users can connect
+            // without registering their own Google Cloud OAuth app; OAuth 2.0 remains selectable.
+            auth_kind: AuthKind::AppPassword,
+            supported_auth_kinds: AUTH_APP_AND_OAUTH,
             default_email_suffix: Some("@gmail.com"),
             email_placeholder_zh: "输入 Google 账号名（无需填 @gmail.com）",
             email_placeholder_en: "Google username (without @gmail.com)",
-            help_zh: "支持 Google OAuth 2.0 浏览器授权，或前往下方入口开启两步验证并生成 16 位应用专用密码。",
-            help_en: "Sign in via Google OAuth 2.0 in browser, or generate a 16-char App Password below.",
+            help_zh: "推荐：开启 Google 两步验证后在下方生成 16 位「应用专用密码」（粘贴时自动去除空格）。也可切换 OAuth 2.0 并使用自建 Google Cloud 桌面端凭证授权。",
+            help_en: "Recommended: Enable 2-Step Verification and generate a 16-char Google App Password below (spaces are stripped automatically), or switch to OAuth 2.0 with your own Google Cloud Desktop client.",
             action_links: GMAIL_LINKS,
         },
         ProviderKind::Outlook => ProviderTemplate {
             kind,
             imap_host: "outlook.office365.com",
             imap_port: 993,
+            // Microsoft permanently retired Basic Auth & App Passwords for personal Outlook.com IMAP on 2024-09-16.
             auth_kind: AuthKind::OAuth2XOAuth2,
+            supported_auth_kinds: AUTH_OAUTH_ONLY,
             default_email_suffix: Some("@outlook.com"),
-            email_placeholder_zh: "输入用户名（Hotmail 可直接填完整邮箱）",
-            email_placeholder_en: "Username (or full @hotmail.com address)",
-            help_zh: "支持 Microsoft OAuth 2.0 系统浏览器授权，也可在下方安全设置页确认 IMAP 已开启。",
-            help_en: "Sign in via Microsoft OAuth 2.0 in browser or verify IMAP access below.",
+            email_placeholder_zh: "输入用户名（Hotmail / Live 可直接填完整邮箱）",
+            email_placeholder_en: "Username (or full @hotmail.com / @live.com address)",
+            help_zh: "微软已全面停用个人 Outlook/Hotmail 的 IMAP 基础密码与应用密码，仅支持 OAuth 2.0。请在 Azure 注册「移动和桌面应用」并添加回调 http://127.0.0.1，填入 Client ID 后点击浏览器授权。",
+            help_en: "Microsoft disabled Basic Auth / App Passwords for Outlook.com IMAP. Register a Public Client / Desktop app in Azure with loopback redirect http://127.0.0.1, enter its Client ID, and authorize via browser.",
             action_links: OUTLOOK_LINKS,
         },
         ProviderKind::QqMail => ProviderTemplate {
@@ -123,6 +134,7 @@ pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
             imap_host: "imap.qq.com",
             imap_port: 993,
             auth_kind: AuthKind::ImapAuthCode,
+            supported_auth_kinds: AUTH_CODE_ONLY,
             default_email_suffix: Some("@qq.com"),
             email_placeholder_zh: "输入 QQ 号或前缀（Foxmail 可直接填完整地址）",
             email_placeholder_en: "QQ number or prefix (full @foxmail.com also works)",
@@ -135,11 +147,12 @@ pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
             imap_host: "imap.163.com",
             imap_port: 993,
             auth_kind: AuthKind::ImapAuthCode,
+            supported_auth_kinds: AUTH_CODE_ONLY,
             default_email_suffix: Some("@163.com"),
-            email_placeholder_zh: "输入 163 前缀（126 邮箱可直接填完整地址）",
-            email_placeholder_en: "163 prefix (or full @126.com address)",
-            help_zh: "点击下方入口登录网易邮箱，在「设置 → POP3/SMTP/IMAP」开启 IMAP 并生成客户端授权密码。",
-            help_en: "Open NetEase Mail settings below to enable IMAP and create an authorization password.",
+            email_placeholder_zh: "输入 163 前缀（填 @126.com / @yeah.net 自动切换服务器）",
+            email_placeholder_en: "163 prefix (full @126.com / @yeah.net auto-switches host)",
+            help_zh: "在网易邮箱「设置 → POP3/SMTP/IMAP」开启 IMAP 并生成 16 位客户端授权密码（已内置 RFC 2971 IMAP ID 防拦截）。",
+            help_en: "Enable IMAP in NetEase Mail settings and create a 16-char client auth password (RFC 2971 IMAP ID is sent automatically).",
             action_links: NETEASE_LINKS,
         },
         ProviderKind::ICloud => ProviderTemplate {
@@ -147,11 +160,12 @@ pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
             imap_host: "imap.mail.me.com",
             imap_port: 993,
             auth_kind: AuthKind::AppPassword,
+            supported_auth_kinds: AUTH_APP_ONLY,
             default_email_suffix: Some("@icloud.com"),
-            email_placeholder_zh: "输入 iCloud 邮箱前缀",
-            email_placeholder_en: "iCloud username (without @icloud.com)",
-            help_zh: "点击下方入口登录 Apple 账号，在「登录与安全性 → App 专用密码」中生成密码。",
-            help_en: "Sign in to Apple Account below and generate an App-Specific Password.",
+            email_placeholder_zh: "输入 iCloud 邮箱前缀（@me.com / @mac.com 填完整地址）",
+            email_placeholder_en: "iCloud username (or full @me.com / @mac.com address)",
+            help_zh: "需开启 Apple 双重认证，并在「登录与安全性 → App 专用密码」生成 xxxx-xxxx-xxxx-xxxx 格式密码。",
+            help_en: "Requires Apple 2FA. Generate an xxxx-xxxx-xxxx-xxxx App-Specific Password in Apple Account settings.",
             action_links: ICLOUD_LINKS,
         },
         ProviderKind::CustomImap => ProviderTemplate {
@@ -159,11 +173,12 @@ pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
             imap_host: "",
             imap_port: 993,
             auth_kind: AuthKind::AppPassword,
+            supported_auth_kinds: AUTH_APP_ONLY,
             default_email_suffix: None,
             email_placeholder_zh: "输入完整企业邮箱地址，例如 name@company.com",
             email_placeholder_en: "Full email address, e.g. name@company.com",
-            help_zh: "适用于企业邮箱与自建邮箱，填写完整邮箱地址、IMAPS 服务器地址与密码/授权码。",
-            help_en: "For enterprise or self-hosted servers. Enter full address, IMAPS host, and password.",
+            help_zh: "适用于企业邮箱与自建邮箱，填写完整邮箱地址、IMAPS 服务器地址（端口通常为 993）与密码/授权码。",
+            help_en: "For enterprise or self-hosted servers. Enter full address, IMAPS host (usually port 993), and password.",
             action_links: CUSTOM_LINKS,
         },
     }
@@ -182,6 +197,38 @@ pub fn resolve_full_email(raw_input: &str, default_suffix: Option<&str>) -> Stri
         format!("{trimmed}{suffix}")
     } else {
         trimmed.to_string()
+    }
+}
+
+/// Resolves the official IMAP host for an email address under a provider template.
+/// Notably handles NetEase multi-domain hosts (`imap.163.com`, `imap.126.com`, `imap.yeah.net`).
+pub fn imap_host_for_email(kind: ProviderKind, email: &str) -> &'static str {
+    if kind == ProviderKind::NetEase163 {
+        let domain = email
+            .split('@')
+            .nth(1)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        return match domain.as_str() {
+            "126.com" => "imap.126.com",
+            "yeah.net" => "imap.yeah.net",
+            _ => "imap.163.com",
+        };
+    }
+    template_for(kind).imap_host
+}
+
+/// Normalizes a user-pasted IMAP credential according to provider format rules:
+/// - Google App Passwords (`abcd efgh ijkl mnop`) and QQ/NetEase 16-char auth codes have internal
+///   whitespace stripped so direct copy-paste from provider pages always works.
+/// - iCloud App-Specific Passwords (`xxxx-xxxx-xxxx-xxxx`), custom passwords, and OAuth tokens
+///   only trim outer whitespace.
+pub fn normalize_imap_secret(kind: ProviderKind, auth_kind: AuthKind, raw: &str) -> String {
+    match (kind, auth_kind) {
+        (ProviderKind::Gmail, AuthKind::AppPassword)
+        | (_, AuthKind::ImapAuthCode) => raw.chars().filter(|c| !c.is_whitespace()).collect(),
+        _ => raw.trim().to_string(),
     }
 }
 
@@ -239,13 +286,33 @@ pub fn generate_pkce() -> PkceChallenge {
     }
 }
 
-/// Builds the OAuth 2.0 authorization URL for Gmail or Outlook using loopback redirect + PKCE.
+/// Official OAuth 2.0 token endpoint for providers supporting XOAUTH2.
+pub fn oauth_token_endpoint(kind: ProviderKind) -> Option<&'static str> {
+    match kind {
+        ProviderKind::Gmail => Some("https://oauth2.googleapis.com/token"),
+        ProviderKind::Outlook => Some("https://login.microsoftonline.com/common/oauth2/v2.0/token"),
+        _ => None,
+    }
+}
+
+/// Google's OAuth 2.0 Desktop App client still requires `client_secret` at `/token`,
+/// whereas Microsoft Entra ID Public Client PKCE does not.
+pub fn oauth_requires_client_secret(kind: ProviderKind) -> bool {
+    matches!(kind, ProviderKind::Gmail)
+}
+
+/// Builds the OAuth 2.0 authorization URL for Gmail or Outlook using RFC 8252 loopback redirect + PKCE.
+/// Returns `None` if `client_id` is empty or the provider does not support OAuth 2.0.
 pub fn build_oauth_authorize_url(
     kind: ProviderKind,
     client_id: &str,
     redirect_port: u16,
     pkce: &PkceChallenge,
 ) -> Option<String> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return None;
+    }
     let redirect_uri = format!("http://127.0.0.1:{redirect_port}/oauth/callback");
     let (auth_endpoint, scope) = match kind {
         ProviderKind::Gmail => (
@@ -260,16 +327,26 @@ pub fn build_oauth_authorize_url(
     };
 
     let mut url = url::Url::parse(auth_endpoint).ok()?;
-    url.query_pairs_mut()
-        .append_pair("client_id", client_id)
-        .append_pair("response_type", "code")
-        .append_pair("redirect_uri", &redirect_uri)
-        .append_pair("scope", scope)
-        .append_pair("code_challenge", &pkce.challenge)
-        .append_pair("code_challenge_method", "S256")
-        .append_pair("state", &pkce.state)
-        .append_pair("access_type", "offline")
-        .append_pair("prompt", "consent");
+    {
+        let mut q = url.query_pairs_mut();
+        q.append_pair("client_id", client_id)
+            .append_pair("response_type", "code")
+            .append_pair("redirect_uri", &redirect_uri)
+            .append_pair("scope", scope)
+            .append_pair("code_challenge", &pkce.challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", &pkce.state);
+        match kind {
+            ProviderKind::Gmail => {
+                q.append_pair("access_type", "offline")
+                    .append_pair("prompt", "consent");
+            }
+            ProviderKind::Outlook => {
+                q.append_pair("prompt", "select_account");
+            }
+            _ => {}
+        }
+    }
     Some(url.to_string())
 }
 
@@ -298,10 +375,39 @@ mod tests {
     }
 
     #[test]
+    fn resolves_netease_domain_hosts() {
+        assert_eq!(imap_host_for_email(ProviderKind::NetEase163, "a@163.com"), "imap.163.com");
+        assert_eq!(imap_host_for_email(ProviderKind::NetEase163, "a@126.com"), "imap.126.com");
+        assert_eq!(imap_host_for_email(ProviderKind::NetEase163, "a@yeah.net"), "imap.yeah.net");
+    }
+
+    #[test]
+    fn normalizes_provider_secrets() {
+        assert_eq!(
+            normalize_imap_secret(ProviderKind::Gmail, AuthKind::AppPassword, "abcd efgh ijkl mnop"),
+            "abcdefghijklmnop"
+        );
+        assert_eq!(
+            normalize_imap_secret(ProviderKind::QqMail, AuthKind::ImapAuthCode, " abcd efgh "),
+            "abcdefgh"
+        );
+        assert_eq!(
+            normalize_imap_secret(ProviderKind::ICloud, AuthKind::AppPassword, " abcd-efgh-ijkl-mnop "),
+            "abcd-efgh-ijkl-mnop"
+        );
+    }
+
+    #[test]
     fn builds_pkce_and_oauth_url() {
         let pkce = generate_pkce();
-        let url = build_oauth_authorize_url(ProviderKind::Gmail, "test-client", 43123, &pkce).unwrap();
-        assert!(url.contains("code_challenge_method=S256"));
-        assert!(url.contains("127.0.0.1%3A43123"));
+        assert!(build_oauth_authorize_url(ProviderKind::Gmail, "   ", 43123, &pkce).is_none());
+        let gmail_url = build_oauth_authorize_url(ProviderKind::Gmail, "test-client", 43123, &pkce).unwrap();
+        assert!(gmail_url.contains("code_challenge_method=S256"));
+        assert!(gmail_url.contains("127.0.0.1%3A43123"));
+        assert!(gmail_url.contains("access_type=offline"));
+
+        let outlook_url = build_oauth_authorize_url(ProviderKind::Outlook, "test-client", 43123, &pkce).unwrap();
+        assert!(outlook_url.contains("IMAP.AccessAsUser.All"));
+        assert!(!outlook_url.contains("access_type=offline"));
     }
 }

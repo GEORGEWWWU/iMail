@@ -9,6 +9,10 @@ pub struct StoredSecret {
     pub secret: String,
     pub refresh_token: Option<String>,
     pub expires_at_ts: Option<i64>,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_secret: Option<String>,
 }
 
 /// Manages encrypted credentials using Windows Credential Manager first,

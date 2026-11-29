@@ -582,6 +582,123 @@ impl SystemTrayHandle {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct WindowsSystemProxy {
+    pub enabled: bool,
+    pub server: String,
+    pub bypass: String,
+}
+
+/// Reads the current user's Windows Internet Settings proxy configuration from the registry.
+/// Returns `None` if proxy is disabled or `ProxyServer` is empty.
+pub fn read_windows_system_proxy() -> Option<WindowsSystemProxy> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
+            RegOpenKeyExW, RegQueryValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut hkey = HKEY::default();
+        let open_err = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                0,
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if open_err.is_err() {
+            return None;
+        }
+
+        let query_dword = |name: &str| -> Option<u32> {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut val: u32 = 0;
+            let mut ty = REG_VALUE_TYPE::default();
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let res = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(&mut val as *mut u32 as *mut u8),
+                    Some(&mut size),
+                )
+            };
+            if res.is_ok() && ty == REG_DWORD {
+                Some(val)
+            } else {
+                None
+            }
+        };
+
+        let query_sz = |name: &str| -> Option<String> {
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut ty = REG_VALUE_TYPE::default();
+            let mut size: u32 = 0;
+            let res = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    None,
+                    Some(&mut size),
+                )
+            };
+            if res.is_err() || ty != REG_SZ || size < 2 {
+                return None;
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            let res2 = unsafe {
+                RegQueryValueExW(
+                    hkey,
+                    PCWSTR(wide.as_ptr()),
+                    None,
+                    Some(&mut ty),
+                    Some(buf.as_mut_ptr() as *mut u8),
+                    Some(&mut size),
+                )
+            };
+            if res2.is_err() {
+                return None;
+            }
+            while buf.last() == Some(&0) {
+                buf.pop();
+            }
+            Some(String::from_utf16_lossy(&buf).trim().to_string())
+        };
+
+        let enabled = query_dword("ProxyEnable").unwrap_or(0) != 0;
+        let server = query_sz("ProxyServer").unwrap_or_default();
+        let bypass = query_sz("ProxyOverride").unwrap_or_default();
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+
+        if enabled && !server.is_empty() {
+            return Some(WindowsSystemProxy {
+                enabled,
+                server,
+                bypass,
+            });
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
 pub fn warn_if_on_c_drive(path: &std::path::Path) {
     if let Some(s) = path.to_str() {
         if s.to_ascii_uppercase().starts_with("C:") {

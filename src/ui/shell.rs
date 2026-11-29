@@ -415,11 +415,16 @@ pub struct IMailApp {
     // Add Account modal state
     show_add_dialog: bool,
     new_provider: ProviderKind,
+    new_auth_kind: AuthKind,
     email_input: Entity<InputState>,
     host_input: Entity<InputState>,
     port_input: Entity<InputState>,
     secret_input: Entity<InputState>,
     oauth_client_input: Entity<InputState>,
+    oauth_secret_input: Entity<InputState>,
+    oauth_pending_refresh: Option<String>,
+    oauth_pending_expires: Option<i64>,
+    oauth_authorizing: bool,
     dialog_status: Option<(bool, String)>,
     testing_connection: bool,
 
@@ -614,8 +619,9 @@ impl IMailApp {
         });
         let host_input = cx.new(|cx| InputState::new(window, cx).default_value(init_tpl.imap_host));
         let port_input = cx.new(|cx| InputState::new(window, cx).default_value(init_tpl.imap_port.to_string()));
-        let secret_input = cx.new(|cx| InputState::new(window, cx).placeholder("16 位授权码 / App Password / Token"));
-        let oauth_client_input = cx.new(|cx| InputState::new(window, cx).placeholder("OAuth 2.0 Client ID（可选）"));
+        let secret_input = cx.new(|cx| InputState::new(window, cx).placeholder("16 位授权码（非登录密码）"));
+        let oauth_client_input = cx.new(|cx| InputState::new(window, cx).placeholder("OAuth 2.0 Client ID（必填）"));
+        let oauth_secret_input = cx.new(|cx| InputState::new(window, cx).placeholder("OAuth 2.0 Client Secret（Google 桌面端必填）"));
 
         // Live clear-button visibility on every keystroke + Enter to search!
         cx.subscribe(&search_input, |this: &mut Self, state, event: &InputEvent, cx| match event {
@@ -638,9 +644,20 @@ impl IMailApp {
         })
         .detach();
 
-        // Dynamically hide preset email suffix if user types `@` (e.g. `@foxmail.com`)
-        cx.subscribe(&email_input, |_this: &mut Self, _state, event: &InputEvent, cx| {
+        // Dynamically hide preset email suffix if user types `@` (e.g. `@foxmail.com`),
+        // and auto-switch NetEase IMAP host when user enters `@126.com` / `@yeah.net`.
+        cx.subscribe_in(&email_input, window, |this: &mut Self, state, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::Change) {
+                if this.new_provider == ProviderKind::NetEase163 {
+                    let typed = state.read(cx).value().to_string();
+                    if typed.contains('@') {
+                        let target_host = providers::imap_host_for_email(ProviderKind::NetEase163, &typed);
+                        let current_host = this.host_input.read(cx).value().to_string();
+                        if current_host != target_host {
+                            this.host_input.update(cx, |s, cx| s.set_value(target_host, window, cx));
+                        }
+                    }
+                }
                 cx.notify();
             }
         })
@@ -693,11 +710,16 @@ impl IMailApp {
             active_search: String::new(),
             show_add_dialog,
             new_provider: default_provider,
+            new_auth_kind: init_tpl.auth_kind,
             email_input,
             host_input,
             port_input,
             secret_input,
             oauth_client_input,
+            oauth_secret_input,
+            oauth_pending_refresh: None,
+            oauth_pending_expires: None,
+            oauth_authorizing: false,
             dialog_status: None,
             testing_connection: false,
             confirm_modal: None,
@@ -1056,9 +1078,38 @@ impl IMailApp {
         .detach();
     }
 
+    fn secret_placeholder_for(kind: ProviderKind, auth_kind: AuthKind, zh: bool) -> &'static str {
+        match (kind, auth_kind, zh) {
+            (_, AuthKind::OAuth2XOAuth2, true) => "点击下方「浏览器 OAuth 授权」自动获取，或粘贴 Access Token",
+            (_, AuthKind::OAuth2XOAuth2, false) => "Click OAuth button below or paste Access Token",
+            (ProviderKind::Gmail, AuthKind::AppPassword, true) => "16 位 Google 应用专用密码（粘贴时自动去空格）",
+            (ProviderKind::Gmail, AuthKind::AppPassword, false) => "16-char Google App Password (spaces auto-stripped)",
+            (ProviderKind::ICloud, AuthKind::AppPassword, true) => "xxxx-xxxx-xxxx-xxxx 格式 Apple App 专用密码",
+            (ProviderKind::ICloud, AuthKind::AppPassword, false) => "xxxx-xxxx-xxxx-xxxx Apple App-Specific Password",
+            (_, AuthKind::ImapAuthCode, true) => "16 位客户端授权码（非邮箱登录密码）",
+            (_, AuthKind::ImapAuthCode, false) => "16-char IMAP authorization code",
+            (_, AuthKind::AppPassword, true) => "邮箱密码或客户端专用密码",
+            (_, AuthKind::AppPassword, false) => "Mail password or app password",
+        }
+    }
+
+    fn set_dialog_auth_kind(&mut self, auth_kind: AuthKind, window: &mut Window, cx: &mut Context<Self>) {
+        self.new_auth_kind = auth_kind;
+        self.oauth_pending_refresh = None;
+        self.oauth_pending_expires = None;
+        let zh = self.settings.locale == Locale::ZhCn;
+        let ph = Self::secret_placeholder_for(self.new_provider, auth_kind, zh);
+        self.secret_input.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+        self.dialog_status = None;
+        cx.notify();
+    }
+
     fn apply_provider_template(&mut self, kind: ProviderKind, window: &mut Window, cx: &mut Context<Self>) {
         self.new_provider = kind;
         let tpl = providers::template_for(kind);
+        self.new_auth_kind = tpl.auth_kind;
+        self.oauth_pending_refresh = None;
+        self.oauth_pending_expires = None;
         let zh = self.settings.locale == Locale::ZhCn;
         self.email_input.update(cx, |s, cx| {
             s.set_placeholder(
@@ -1071,6 +1122,8 @@ impl IMailApp {
                 cx,
             );
         });
+        let ph = Self::secret_placeholder_for(kind, tpl.auth_kind, zh);
+        self.secret_input.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
         self.host_input.update(cx, |s, cx| s.set_value(tpl.imap_host, window, cx));
         self.port_input.update(cx, |s, cx| s.set_value(tpl.imap_port.to_string(), window, cx));
         self.dialog_status = None;
@@ -4377,7 +4430,8 @@ impl IMailApp {
         let s = strings(self.settings.locale);
         let zh = self.settings.locale == Locale::ZhCn;
         let tpl = providers::template_for(self.new_provider);
-        let is_oauth = tpl.auth_kind == AuthKind::OAuth2XOAuth2;
+        let is_oauth = self.new_auth_kind == AuthKind::OAuth2XOAuth2;
+        let needs_oauth_secret = is_oauth && providers::oauth_requires_client_secret(self.new_provider);
         let suffix_opt = tpl.default_email_suffix;
 
         let all_providers = [
@@ -4663,89 +4717,210 @@ impl IMailApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child(if is_oauth {
-                                                if zh {
-                                                    "OAuth Token / 应用专用密码"
-                                                } else {
-                                                    "OAuth Token / App Password"
-                                                }
-                                            } else if zh {
-                                                "授权码 / 应用专用密码"
-                                            } else {
-                                                "Auth Code / App Password"
-                                            }),
-                                    )
-                                    .child(field_tag(if zh { "本机加密" } else { "Encrypted" })),
-                            )
-                            .child(
-                                div()
-                                    .h(px(34.0))
-                                    .px(px(10.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.bg_field)
-                                    .flex()
-                                    .items_center()
-                                    .child(div().flex_1().child(Input::new(&self.secret_input).appearance(false))),
-                            ),
-                    )
-                    .when(is_oauth, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_muted)
+                                                .child(match (self.new_provider, self.new_auth_kind, zh) {
+                                                    (_, AuthKind::OAuth2XOAuth2, _) => "OAuth Access Token",
+                                                    (_, AuthKind::ImapAuthCode, true) => "授权码",
+                                                    (_, AuthKind::ImapAuthCode, false) => "Auth Code",
+                                                    (ProviderKind::CustomImap, _, true) => "密码 / 授权码",
+                                                    (ProviderKind::CustomImap, _, false) => "Password / Auth Code",
+                                                    (_, AuthKind::AppPassword, true) => "应用专用密码",
+                                                    (_, AuthKind::AppPassword, false) => "App Password",
+                                                }),
+                                        )
+                                        .child(field_tag(if zh { "本机加密" } else { "Encrypted" })),
+                                )
                                 .child(
                                     div()
-                                        .flex_1()
                                         .h(px(34.0))
                                         .px(px(10.0))
                                         .rounded(px(8.0))
                                         .bg(p.bg_field)
                                         .flex()
                                         .items_center()
-                                        .child(div().flex_1().child(Input::new(&self.oauth_client_input).appearance(false))),
+                                        .child(div().flex_1().child(Input::new(&self.secret_input).appearance(false))),
+                                ),
+                    )
+                    .when(tpl.supported_auth_kinds.len() > 1, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child(if zh { "认证方式" } else { "Auth Method" }),
                                 )
                                 .child(
                                     div()
-                                        .id("launch-oauth")
-                                        .h(px(34.0))
-                                        .px(px(12.0))
-                                        .rounded(px(8.0))
-                                        .bg(p.bg_field)
-                                        .hover(|st| st.bg(p.bg_hover))
-                                        .active(|st| st.bg(p.bg_selected))
+                                        .p(px(2.5))
+                                        .rounded(px(7.0))
+                                        .bg(p.bg_subtle)
                                         .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .text_color(p.text_primary)
-                                        .text_size(px(12.0))
-                                        .cursor_pointer()
-                                        .child(s.oauth_browser_btn)
-                                        .child(lucide_icon(IconName::ArrowUpRight, 13.0, p.text_secondary))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let cid = this.oauth_client_input.read(cx).value().to_string();
-                                            let cid = if cid.trim().is_empty() {
-                                                "YOUR_OAUTH_CLIENT_ID".to_string()
-                                            } else {
-                                                cid
+                                        .gap(px(3.0))
+                                        .children(tpl.supported_auth_kinds.iter().enumerate().map(|(ai, &ak)| {
+                                            let active = self.new_auth_kind == ak;
+                                            let label = match (ak, zh) {
+                                                (AuthKind::AppPassword, true) => "应用专用密码",
+                                                (AuthKind::AppPassword, false) => "App Password",
+                                                (AuthKind::OAuth2XOAuth2, _) => "OAuth 2.0",
+                                                (AuthKind::ImapAuthCode, true) => "授权码",
+                                                (AuthKind::ImapAuthCode, false) => "Auth Code",
                                             };
-                                            let pkce = providers::generate_pkce();
-                                            if let Some(url) = providers::build_oauth_authorize_url(
-                                                this.new_provider,
-                                                &cid,
-                                                43123,
-                                                &pkce,
-                                            ) {
-                                                let _ = platform_windows::open_external_url(&url);
-                                                this.dialog_status = Some((true, "已在系统浏览器打开 OAuth 2.0 (PKCE) 授权页".into()));
-                                            }
-                                            cx.notify();
+                                            div()
+                                                .id(SharedString::from(format!("auth-mode-{ai}")))
+                                                .px(px(9.0))
+                                                .py(px(3.5))
+                                                .rounded(px(5.0))
+                                                .bg(if active { p.bg_selected } else { rgba(0x00000000) })
+                                                .hover(|st| st.bg(if active { p.bg_selected } else { p.bg_hover }))
+                                                .text_size(px(11.5))
+                                                .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                                                .text_color(if active { p.text_primary } else { p.text_secondary })
+                                                .cursor_pointer()
+                                                .child(label)
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_dialog_auth_kind(ak, window, cx);
+                                                }))
                                         })),
                                 ),
+                        )
+                    })
+                    .when(is_oauth, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .h(px(34.0))
+                                                .px(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(p.bg_field)
+                                                .flex()
+                                                .items_center()
+                                                .child(div().flex_1().child(Input::new(&self.oauth_client_input).appearance(false))),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("launch-oauth")
+                                                .h(px(34.0))
+                                                .px(px(12.0))
+                                                .rounded(px(8.0))
+                                                .bg(p.bg_field)
+                                                .hover(|st| st.bg(p.bg_hover))
+                                                .active(|st| st.bg(p.bg_selected))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_color(p.text_primary)
+                                                .text_size(px(12.0))
+                                                .cursor_pointer()
+                                                .child(if self.oauth_authorizing {
+                                                    if zh { "等待授权…" } else { "Authorizing…" }
+                                                } else {
+                                                    s.oauth_browser_btn
+                                                })
+                                                .child(lucide_icon(IconName::ArrowUpRight, 13.0, p.text_secondary))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    if this.oauth_authorizing {
+                                                        return;
+                                                    }
+                                                    let cid = this.oauth_client_input.read(cx).value().trim().to_string();
+                                                    let csec = this.oauth_secret_input.read(cx).value().trim().to_string();
+                                                    if cid.is_empty() {
+                                                        this.dialog_status = Some((
+                                                            false,
+                                                            "请先填写有效的 OAuth 2.0 Client ID（不可留空）".into(),
+                                                        ));
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    if providers::oauth_requires_client_secret(this.new_provider)
+                                                        && csec.is_empty()
+                                                    {
+                                                        this.dialog_status = Some((
+                                                            false,
+                                                            "Google 桌面端 OAuth 2.0 需要同时填写 Client Secret".into(),
+                                                        ));
+                                                        cx.notify();
+                                                        return;
+                                                    }
+                                                    this.oauth_authorizing = true;
+                                                    this.dialog_status = Some((
+                                                        true,
+                                                        "已在系统浏览器打开 OAuth 2.0 授权页，请在浏览器完成登录后返回…".into(),
+                                                    ));
+                                                    cx.notify();
+
+                                                    let provider = this.new_provider;
+                                                    let rt = this.rt.clone();
+                                                    let csec_opt = if csec.is_empty() { None } else { Some(csec) };
+                                                    let secret_input = this.secret_input.clone();
+                                                    cx.spawn_in(window, async move |this, cx| {
+                                                        let res = rt
+                                                            .spawn(async move {
+                                                                sync_engine::oauth::run_oauth_pkce_flow(
+                                                                    provider,
+                                                                    &cid,
+                                                                    csec_opt.as_deref(),
+                                                                )
+                                                                .await
+                                                            })
+                                                            .await;
+                                                        let _ = this.update_in(cx, |this, window, cx| {
+                                                            this.oauth_authorizing = false;
+                                                            match res {
+                                                                Ok(Ok(tok)) => {
+                                                                    this.oauth_pending_refresh = tok.refresh_token;
+                                                                    this.oauth_pending_expires = tok.expires_at_ts;
+                                                                    secret_input.update(cx, |s, cx| {
+                                                                        s.set_value(tok.access_token, window, cx);
+                                                                    });
+                                                                    this.dialog_status = Some((
+                                                                        true,
+                                                                        "OAuth 2.0 授权成功，已自动填入 Access Token".into(),
+                                                                    ));
+                                                                }
+                                                                Ok(Err(e)) => {
+                                                                    this.dialog_status = Some((false, format!("OAuth 授权失败: {e}")));
+                                                                }
+                                                                Err(e) => {
+                                                                    this.dialog_status = Some((false, format!("授权任务异常: {e}")));
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
+                                                })),
+                                        ),
+                                )
+                                .when(needs_oauth_secret, |el2| {
+                                    el2.child(
+                                        div()
+                                            .h(px(34.0))
+                                            .px(px(10.0))
+                                            .rounded(px(8.0))
+                                            .bg(p.bg_field)
+                                            .flex()
+                                            .items_center()
+                                            .child(div().flex_1().child(Input::new(&self.oauth_secret_input).appearance(false))),
+                                    )
+                                }),
                         )
                     })
                     .when_some(self.dialog_status.clone(), |el, (ok, msg)| {
@@ -4800,10 +4975,12 @@ impl IMailApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let raw_email = this.email_input.read(cx).value().to_string();
                                         let email = providers::resolve_full_email(&raw_email, suffix_opt);
-                                        let host = this.host_input.read(cx).value().to_string();
-                                        let port: u16 = this.port_input.read(cx).value().parse().unwrap_or(993);
-                                        let secret = this.secret_input.read(cx).value().to_string();
-                                        if email.is_empty() || host.trim().is_empty() || secret.trim().is_empty() {
+                                        let host = this.host_input.read(cx).value().trim().to_string();
+                                        let port: u16 = this.port_input.read(cx).value().trim().parse().unwrap_or(993);
+                                        let auth_kind = this.new_auth_kind;
+                                        let raw_secret = this.secret_input.read(cx).value().to_string();
+                                        let secret = providers::normalize_imap_secret(this.new_provider, auth_kind, &raw_secret);
+                                        if email.is_empty() || host.is_empty() || secret.is_empty() {
                                             this.dialog_status = Some((false, "请填写完整的邮箱账号、服务器与授权码/令牌".into()));
                                             cx.notify();
                                             return;
@@ -4813,7 +4990,6 @@ impl IMailApp {
                                             imap_port: port,
                                             ..Default::default()
                                         };
-                                        let auth_kind = providers::template_for(this.new_provider).auth_kind;
                                         this.testing_connection = true;
                                         this.dialog_status = Some((true, format!("正在验证 {email} 的 TLS 与 IMAP 登录…")));
                                         cx.notify();
@@ -4857,7 +5033,9 @@ impl IMailApp {
                                         let email = providers::resolve_full_email(&raw_email, suffix_opt);
                                         let host = this.host_input.read(cx).value().trim().to_string();
                                         let port: u16 = this.port_input.read(cx).value().trim().parse().unwrap_or(993);
-                                        let secret = this.secret_input.read(cx).value().trim().to_string();
+                                        let auth_kind = this.new_auth_kind;
+                                        let raw_secret = this.secret_input.read(cx).value().to_string();
+                                        let secret = providers::normalize_imap_secret(this.new_provider, auth_kind, &raw_secret);
                                         if email.is_empty() || host.is_empty() || secret.is_empty() {
                                             this.dialog_status = Some((false, "请填写邮箱账号、服务器与授权码/令牌".into()));
                                             cx.notify();
@@ -4865,11 +5043,31 @@ impl IMailApp {
                                         }
                                         let acc_id = format!("acc-{}", uuid::Uuid::new_v4());
                                         let cred_ref = format!("cred-{acc_id}");
+                                        let oauth_cid = this.oauth_client_input.read(cx).value().trim().to_string();
+                                        let oauth_csec = this.oauth_secret_input.read(cx).value().trim().to_string();
                                         let stored = StoredSecret {
                                             username: email.clone(),
                                             secret,
-                                            refresh_token: None,
-                                            expires_at_ts: None,
+                                            refresh_token: if auth_kind == AuthKind::OAuth2XOAuth2 {
+                                                this.oauth_pending_refresh.clone()
+                                            } else {
+                                                None
+                                            },
+                                            expires_at_ts: if auth_kind == AuthKind::OAuth2XOAuth2 {
+                                                this.oauth_pending_expires
+                                            } else {
+                                                None
+                                            },
+                                            oauth_client_id: if auth_kind == AuthKind::OAuth2XOAuth2 && !oauth_cid.is_empty() {
+                                                Some(oauth_cid)
+                                            } else {
+                                                None
+                                            },
+                                            oauth_client_secret: if auth_kind == AuthKind::OAuth2XOAuth2 && !oauth_csec.is_empty() {
+                                                Some(oauth_csec)
+                                            } else {
+                                                None
+                                            },
                                         };
                                         if let Err(e) = this.creds.save(&cred_ref, &stored) {
                                             this.dialog_status = Some((false, format!("凭据保存失败: {e}")));
@@ -4886,7 +5084,7 @@ impl IMailApp {
                                             provider: detected,
                                             email: email.clone(),
                                             display_name: detected.display_name(this.settings.locale == Locale::ZhCn).into(),
-                                            auth_kind: providers::template_for(detected).auth_kind,
+                                            auth_kind,
                                             server: ServerConfig {
                                                 imap_host: host,
                                                 imap_port: port,
