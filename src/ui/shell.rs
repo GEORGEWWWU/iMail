@@ -1709,10 +1709,15 @@ impl IMailApp {
                             }))
                     })),
             )
-            .child({
-                use chrono::{Duration as ChronoDuration, Local};
-                let zh = self.settings.locale == Locale::ZhCn;
-                let today = Local::now().date_naive();
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child({
+                        use chrono::{Duration as ChronoDuration, Local};
+                        let zh = self.settings.locale == Locale::ZhCn;
+                        let today = Local::now().date_naive();
                 let today_count = self.daily_mail_counts.get(&today).copied().unwrap_or(0);
                 let mut max_7d = today_count.max(1);
                 let mut week_count = 0usize;
@@ -1783,7 +1788,6 @@ impl IMailApp {
 
                 div()
                     .id("sidebar-stats-card")
-                    .mb(px(6.0))
                     .p(px(10.0))
                     .rounded(px(10.0))
                     .bg(p.bg_surface)
@@ -1997,6 +2001,7 @@ impl IMailApp {
                         this.nav = NavSection::Settings;
                         cx.notify();
                     })),
+            )
             )
     }
 
