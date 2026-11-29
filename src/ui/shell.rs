@@ -9,6 +9,7 @@ use domain::*;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ElementExt as BaseElementExt, SelectableText, TextSelection};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -1365,6 +1366,10 @@ impl IMailApp {
         self.show_toast(true, toast_msg, cx);
     }
 
+    fn copy_account_email(&mut self, email: String, cx: &mut Context<Self>) {
+        self.copy_text_to_clipboard(email, strings(self.settings.locale).account_email_copied, cx);
+    }
+
     fn current_reader_full_text(&self) -> Option<String> {
         let detail = self.selected_detail.as_ref()?;
         if !self.reader_plain_mode {
@@ -2178,8 +2183,11 @@ impl IMailApp {
                     })
                     .children(self.accounts.iter().enumerate().map(|(idx, acc)| {
                         let active = self.nav == NavSection::Account(idx);
+                        let app = cx.weak_entity();
+                        let email = acc.email.clone();
+                        let copy_label = s.copy_account_email;
                         div()
-                            .id(SharedString::from(format!("acc-nav-{idx}")))
+                            .id(SharedString::from(format!("acc-nav-{}", acc.id)))
                             .h(px(32.0))
                             .px(px(9.0))
                             .rounded(px(7.0))
@@ -2222,6 +2230,15 @@ impl IMailApp {
                                 this.list_scroll.reset_to_top();
                                 cx.notify();
                             }))
+                            .context_menu(move |menu, _, _| {
+                                let app = app.clone();
+                                let email = email.clone();
+                                menu.item(PopupMenuItem::new(copy_label).on_click(move |_, _, cx| {
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.copy_account_email(email.clone(), cx);
+                                    });
+                                }))
+                            })
                     })),
             )
             .child(
@@ -2540,6 +2557,8 @@ impl IMailApp {
     fn render_mail_list(&self, p: Palette, is_dark: bool, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let s = strings(self.settings.locale);
         let total_pages = (self.total_messages + PAGE_SIZE - 1).max(1) / PAGE_SIZE;
+        let title = self.current_view_title();
+        let can_copy_title = matches!(self.nav, NavSection::Account(idx) if self.accounts.get(idx).is_some());
 
         let filters = [
             (QuickFilter::All, s.filter_all),
@@ -2573,11 +2592,19 @@ impl IMailApp {
                             .justify_between()
                             .child(
                                 div()
+                                    .id("mail-list-title")
                                     .text_size(px(15.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
                                     .truncate()
-                                    .child(self.current_view_title()),
+                                    .child(title.clone())
+                                    .when(can_copy_title, |el| {
+                                        el.cursor_pointer()
+                                            .hover(|style| style.text_color(p.accent_blue))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.copy_account_email(title.clone(), cx);
+                                            }))
+                                    }),
                             )
                             .when(self.total_messages > 0, |el| {
                                 el.child(
