@@ -2,7 +2,7 @@ use crate::i18n::strings;
 use crate::ui::components::*;
 use crate::ui::desktop_notification::{
     DesktopNotificationCard, DesktopNotificationPayload, NOTIF_CANVAS_H, NOTIF_CANVAS_W,
-    NOTIF_SLOT_STRIDE,
+    NOTIF_SLOT_STRIDE, encode_locale, encode_theme_mode,
 };
 use crate::ui::theme::{Palette, lucide_icon};
 use domain::*;
@@ -18,7 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use storage::MailDatabase;
 use sync_engine::{NewMailNotice, SyncEvent, SyncManager};
@@ -392,6 +392,8 @@ pub struct IMailApp {
     tray_menu_window: Option<AnyWindowHandle>,
     desktop_notif_slots: [Option<(u64, AnyWindowHandle)>; 3],
     desktop_notif_seq: u64,
+    shared_theme_mode: Arc<AtomicU8>,
+    shared_locale: Arc<AtomicU8>,
     minimize_to_tray_flag: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
 
@@ -720,12 +722,16 @@ impl IMailApp {
         .detach();
 
         let nav = match initial_view.as_deref() {
-            Some("settings") => NavSection::Settings,
+            Some("settings") | Some("settings-preview-notif") => NavSection::Settings,
             Some("unread") => NavSection::Unread,
             Some("starred") => NavSection::Starred,
             _ => NavSection::Inbox,
         };
+        let auto_preview_notif = matches!(initial_view.as_deref(), Some("settings-preview-notif"));
         let show_add_dialog = matches!(initial_view.as_deref(), Some("add-account"));
+
+        let shared_theme_mode = Arc::new(AtomicU8::new(encode_theme_mode(settings.theme)));
+        let shared_locale = Arc::new(AtomicU8::new(encode_locale(settings.locale)));
 
         let mut app = Self {
             db,
@@ -738,6 +744,8 @@ impl IMailApp {
             tray_menu_window: None,
             desktop_notif_slots: [None, None, None],
             desktop_notif_seq: 0,
+            shared_theme_mode,
+            shared_locale,
             minimize_to_tray_flag,
             quit_flag,
             settings,
@@ -814,6 +822,10 @@ impl IMailApp {
             }
         }
 
+        if auto_preview_notif {
+            app.preview_desktop_notification_card(cx);
+        }
+
         app
     }
 
@@ -830,14 +842,6 @@ impl IMailApp {
         self.reader_doc_epoch = self.reader_doc_epoch.wrapping_add(1);
         self.reader_context_menu = None;
         self.reader_scroll.reset_to_top();
-    }
-
-    pub(crate) fn current_theme_mode(&self) -> ThemeMode {
-        self.settings.theme
-    }
-
-    pub(crate) fn current_locale(&self) -> Locale {
-        self.settings.locale
     }
 
     pub(crate) fn open_message_from_notification(&mut self, msg_id: &str, cx: &mut Context<Self>) {
@@ -868,126 +872,146 @@ impl IMailApp {
         payloads: Vec<DesktopNotificationPayload>,
         cx: &mut Context<Self>,
     ) {
-        let mut iter = payloads.into_iter();
-        if let Some(first) = iter.next() {
-            self.spawn_desktop_notification_card(first, cx);
-        }
-        let rest: Vec<DesktopNotificationPayload> = iter.collect();
-        if !rest.is_empty() {
-            // Subtle 90ms cascade when multiple emails arrive in the same sync batch
-            cx.spawn(async move |this, cx| {
-                for payload in rest {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(90))
-                        .await;
-                    let ok = this
-                        .update(cx, |this, cx| {
-                            this.spawn_desktop_notification_card(payload, cx);
-                        })
-                        .is_ok();
-                    if !ok {
-                        break;
-                    }
-                }
-            })
-            .detach();
+        for (idx, payload) in payloads.into_iter().enumerate() {
+            let delay_ms = (idx as u64) * 90;
+            self.schedule_desktop_notification_card(payload, delay_ms, cx);
         }
     }
 
-    fn spawn_desktop_notification_card(
+    /// Opens a desktop notification popup asynchronously so `IMailApp` is never leased
+    /// during `cx.open_window`, and reveals/positions its Win32 HWND ONLY after
+    /// `cx.open_window` has released GPUI's `AppCell` borrow (preventing synchronous
+    /// `WM_MOVE`/`WM_SIZE` re-entrancy panics).
+    fn schedule_desktop_notification_card(
         &mut self,
         payload: DesktopNotificationPayload,
+        delay_ms: u64,
         cx: &mut Context<Self>,
     ) {
-        // Choose lowest free slot (0 = bottom-right, growing upward); if full, evict oldest card.
-        let slot = self
-            .desktop_notif_slots
-            .iter()
-            .position(|entry| entry.is_none())
-            .unwrap_or_else(|| {
-                self.desktop_notif_slots
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(_, entry)| entry.map(|(id, _)| id).unwrap_or(u64::MAX))
-                    .map(|(idx, _)| idx)
-                    .unwrap_or(0)
-            });
+        self.shared_theme_mode
+            .store(encode_theme_mode(self.settings.theme), Ordering::Relaxed);
+        self.shared_locale
+            .store(encode_locale(self.settings.locale), Ordering::Relaxed);
 
-        if let Some((_, old_handle)) = self.desktop_notif_slots[slot].take() {
-            let _ = old_handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-        }
-
-        self.desktop_notif_seq = self.desktop_notif_seq.wrapping_add(1);
-        let card_id = self.desktop_notif_seq;
-
-        let placement = platform_windows::desktop_notification_slot_placement(
-            slot,
-            NOTIF_CANVAS_W,
-            NOTIF_CANVAS_H,
-            NOTIF_SLOT_STRIDE,
-        );
-        let bounds = Bounds::new(
-            point(px(placement.logical_x), px(placement.logical_y)),
-            size(px(placement.logical_w), px(placement.logical_h)),
-        );
-
-        let theme_mode = self.settings.theme;
-        let locale = self.settings.locale;
-        let main_app = cx.entity().downgrade();
+        let shared_theme_mode = self.shared_theme_mode.clone();
+        let shared_locale = self.shared_locale.clone();
         let main_hwnd = self.hwnd;
 
-        if let Ok(handle) = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                kind: WindowKind::PopUp,
-                window_background: WindowBackgroundAppearance::Transparent,
-                is_resizable: false,
-                is_minimizable: false,
-                is_movable: false,
-                focus: false,
-                show: false,
-                titlebar: Some(TitlebarOptions {
-                    title: None,
-                    appears_transparent: true,
-                    traffic_light_position: None,
-                }),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let mut self_hwnd = None;
-                let mut initially_topmost = true;
-                if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
-                    if let raw_window_handle::RawWindowHandle::Win32(h) = raw.as_raw() {
-                        let raw_hwnd = h.hwnd.get();
-                        self_hwnd = Some(raw_hwnd);
-                        initially_topmost =
-                            platform_windows::configure_and_show_desktop_notification_hwnd(
-                                raw_hwnd,
-                                placement,
-                            );
+        cx.spawn(async move |this, cx| {
+            if delay_ms > 0 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay_ms))
+                    .await;
+            }
+
+            // 1. Reserve a slot & evict oldest card if all 3 slots are full
+            let Ok((slot, card_id, evicted)) = this.update(cx, |this, _| {
+                let slot = this
+                    .desktop_notif_slots
+                    .iter()
+                    .position(|entry| entry.is_none())
+                    .unwrap_or_else(|| {
+                        this.desktop_notif_slots
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, entry)| entry.map(|(id, _)| id).unwrap_or(u64::MAX))
+                            .map(|(idx, _)| idx)
+                            .unwrap_or(0)
+                    });
+                let evicted = this.desktop_notif_slots[slot].take().map(|(_, h)| h);
+                this.desktop_notif_seq = this.desktop_notif_seq.wrapping_add(1);
+                (slot, this.desktop_notif_seq, evicted)
+            }) else {
+                return;
+            };
+
+            if let Some(old_handle) = evicted {
+                let _ = old_handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+
+            let placement = platform_windows::desktop_notification_slot_placement(
+                slot,
+                NOTIF_CANVAS_W,
+                NOTIF_CANVAS_H,
+                NOTIF_SLOT_STRIDE,
+            );
+            let bounds = Bounds::new(
+                point(px(placement.logical_x), px(placement.logical_y)),
+                size(px(placement.logical_w), px(placement.logical_h)),
+            );
+
+            // 2. Open the hidden transparent GPUI window (ZERO Win32 SetWindowPos inside closure!)
+            let captured_hwnd = Arc::new(AtomicIsize::new(0));
+            let captured_hwnd_in = captured_hwnd.clone();
+            let main_app = this.clone();
+
+            let Ok(handle) = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    kind: WindowKind::PopUp,
+                    window_background: WindowBackgroundAppearance::Transparent,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    is_movable: false,
+                    focus: false,
+                    show: false,
+                    titlebar: Some(TitlebarOptions {
+                        title: None,
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let mut self_hwnd = None;
+                    if let Ok(raw) = raw_window_handle::HasWindowHandle::window_handle(window) {
+                        if let raw_window_handle::RawWindowHandle::Win32(h) = raw.as_raw() {
+                            let raw_hwnd = h.hwnd.get();
+                            self_hwnd = Some(raw_hwnd);
+                            captured_hwnd_in.store(raw_hwnd, Ordering::Relaxed);
+                        }
                     }
-                }
-                cx.new(|cx| {
-                    DesktopNotificationCard::new(
-                        slot,
-                        card_id,
-                        payload,
-                        theme_mode,
-                        locale,
-                        main_app,
-                        main_hwnd,
-                        self_hwnd,
-                        initially_topmost,
-                        window,
-                        cx,
-                    )
-                })
-            },
-        ) {
-            self.desktop_notif_slots[slot] = Some((card_id, handle.into()));
-        }
+                    cx.new(|cx| {
+                        DesktopNotificationCard::new(
+                            slot,
+                            card_id,
+                            payload,
+                            shared_theme_mode,
+                            shared_locale,
+                            main_app,
+                            main_hwnd,
+                            self_hwnd,
+                            window,
+                            cx,
+                        )
+                    })
+                },
+            ) else {
+                return;
+            };
+
+            // Register handle in slot
+            let _ = this.update(cx, |this, _| {
+                this.desktop_notif_slots[slot] = Some((card_id, handle.into()));
+            });
+
+            // 3. Now AppCell is completely unborrowed: safely apply WS_EX_NOACTIVATE,
+            // fullscreen-safe Z-order, DWM attributes, and reveal via SetWindowPos!
+            let raw_hwnd = captured_hwnd.load(Ordering::Relaxed);
+            if raw_hwnd != 0 {
+                let initially_topmost =
+                    platform_windows::configure_and_show_desktop_notification_hwnd(
+                        raw_hwnd,
+                        placement,
+                    );
+                let _ = handle.update(cx, |card, window, cx| {
+                    card.mark_revealed(initially_topmost, window, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     fn preview_desktop_notification_card(&mut self, cx: &mut Context<Self>) {
@@ -1034,7 +1058,7 @@ impl IMailApp {
                 self.settings.notification_sound_volume,
             );
         }
-        self.spawn_desktop_notification_card(payload, cx);
+        self.schedule_desktop_notification_card(payload, 0, cx);
     }
 
     fn close_tray_menu_if_open(&mut self, cx: &mut Context<Self>) {
@@ -1755,6 +1779,10 @@ impl IMailApp {
                                         } else {
                                             Locale::ZhCn
                                         };
+                                        this.shared_locale.store(
+                                            encode_locale(this.settings.locale),
+                                            Ordering::Relaxed,
+                                        );
                                         let _ = this.db.save_settings(&this.settings);
                                         cx.notify();
                                     })),
@@ -1778,6 +1806,10 @@ impl IMailApp {
                                             ThemeMode::Light => ThemeMode::Dark,
                                             ThemeMode::Dark => ThemeMode::Auto,
                                         };
+                                        this.shared_theme_mode.store(
+                                            encode_theme_mode(this.settings.theme),
+                                            Ordering::Relaxed,
+                                        );
                                         sync_component_theme(this.settings.theme, window, cx);
                                         let _ = this.db.save_settings(&this.settings);
                                         cx.notify();

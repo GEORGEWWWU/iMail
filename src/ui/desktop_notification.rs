@@ -6,8 +6,42 @@ use gpui_kit::assets::IconName;
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+
+#[inline]
+pub fn encode_theme_mode(mode: ThemeMode) -> u8 {
+    match mode {
+        ThemeMode::Auto => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    }
+}
+
+#[inline]
+fn decode_theme_mode(v: u8) -> ThemeMode {
+    match v {
+        1 => ThemeMode::Light,
+        2 => ThemeMode::Dark,
+        _ => ThemeMode::Auto,
+    }
+}
+
+#[inline]
+pub fn encode_locale(locale: Locale) -> u8 {
+    match locale {
+        Locale::ZhCn => 0,
+        Locale::EnUs => 1,
+    }
+}
+
+#[inline]
+fn decode_locale(v: u8) -> Locale {
+    match v {
+        1 => Locale::EnUs,
+        _ => Locale::ZhCn,
+    }
+}
 
 pub const NOTIF_CARD_W: f32 = 348.0;
 pub const NOTIF_CARD_H: f32 = 102.0;
@@ -157,10 +191,11 @@ pub struct DesktopNotificationCard {
     slot: usize,
     card_id: u64,
     payload: DesktopNotificationPayload,
-    theme_mode: ThemeMode,
-    locale: Locale,
+    shared_theme_mode: Arc<AtomicU8>,
+    shared_locale: Arc<AtomicU8>,
     main_app: WeakEntity<IMailApp>,
     main_hwnd: Option<isize>,
+    is_topmost: Arc<AtomicBool>,
     phase: AnimPhase,
     hovered: bool,
     closed: bool,
@@ -172,16 +207,15 @@ impl DesktopNotificationCard {
         slot: usize,
         card_id: u64,
         payload: DesktopNotificationPayload,
-        theme_mode: ThemeMode,
-        locale: Locale,
+        shared_theme_mode: Arc<AtomicU8>,
+        shared_locale: Arc<AtomicU8>,
         main_app: WeakEntity<IMailApp>,
         main_hwnd: Option<isize>,
         self_hwnd: Option<isize>,
-        initially_topmost: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let is_topmost = Arc::new(AtomicBool::new(initially_topmost));
+        let is_topmost = Arc::new(AtomicBool::new(true));
 
         // Lightweight dynamic fullscreen guard (every 250ms while card is alive):
         // yields Z-order immediately if user enters a fullscreen app mid-notification.
@@ -213,16 +247,28 @@ impl DesktopNotificationCard {
             slot,
             card_id,
             payload,
-            theme_mode,
-            locale,
+            shared_theme_mode,
+            shared_locale,
             main_app,
             main_hwnd,
+            is_topmost,
             phase: AnimPhase::Entering {
                 started_at: Instant::now(),
             },
             hovered: false,
             closed: false,
         }
+    }
+
+    /// Updates the initial topmost state and restarts the enter clock right after
+    /// the HWND has been safely configured and revealed outside `App::open_window`.
+    pub fn mark_revealed(&mut self, initially_topmost: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.is_topmost.store(initially_topmost, Ordering::Relaxed);
+        self.phase = AnimPhase::Entering {
+            started_at: Instant::now(),
+        };
+        Self::schedule_next_frame(window, cx);
+        cx.notify();
     }
 
     #[inline]
@@ -334,17 +380,9 @@ impl Render for DesktopNotificationCard {
             Self::schedule_next_frame(window, cx);
         }
 
-        // Sync latest theme/locale from main app if still alive
-        let (theme_mode, locale) = self
-            .main_app
-            .upgrade()
-            .map(|app| {
-                let st = app.read(cx);
-                (st.current_theme_mode(), st.current_locale())
-            })
-            .unwrap_or((self.theme_mode, self.locale));
-        self.theme_mode = theme_mode;
-        self.locale = locale;
+        // Lock-free theme & locale sync (never borrows IMailApp during render/open_window)
+        let theme_mode = decode_theme_mode(self.shared_theme_mode.load(Ordering::Relaxed));
+        let locale = decode_locale(self.shared_locale.load(Ordering::Relaxed));
 
         let (p, is_dark) = Palette::resolve(theme_mode, window.appearance());
         let zh = locale == Locale::ZhCn;
