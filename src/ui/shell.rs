@@ -10,7 +10,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mime_reader::SafeBlock;
 use security::{CredentialStore, StoredSecret};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -413,8 +413,11 @@ pub struct IMailApp {
     search_input: Entity<InputState>,
     active_search: String,
 
-    // Add Account modal state
+    // Add Account & Account Manager modal state
+    show_accounts_dialog: bool,
     show_add_dialog: bool,
+    daily_mail_counts: HashMap<chrono::NaiveDate, usize>,
+    heatmap_hovered: Option<(chrono::NaiveDate, usize)>,
     new_provider: ProviderKind,
     new_auth_kind: AuthKind,
     email_input: Entity<InputState>,
@@ -710,7 +713,10 @@ impl IMailApp {
             reader_context_menu: None,
             search_input,
             active_search: String::new(),
+            show_accounts_dialog: false,
             show_add_dialog,
+            daily_mail_counts: HashMap::new(),
+            heatmap_hovered: None,
             new_provider: default_provider,
             new_auth_kind: init_tpl.auth_kind,
             email_input,
@@ -937,6 +943,7 @@ impl IMailApp {
     fn reload_all(&mut self) {
         self.accounts = self.db.list_accounts().unwrap_or_default();
         self.counts = self.db.counts_overview().unwrap_or((0, 0, 0, 0));
+        self.daily_mail_counts = self.db.daily_mail_counts(260).unwrap_or_default();
         self.reload_messages();
     }
 
@@ -3391,17 +3398,135 @@ impl IMailApp {
             )
     }
 
-    /// Single-column planar settings: Appearance, System/Auto-Start/Tray, Accounts, Persistent Storage.
+    /// Streamlined modern settings: GitHub-style mail heatmap & stats, Account Manager entry,
+    /// core runtime preferences, and persistent storage maintenance.
     fn render_settings(&self, p: Palette, is_dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        use chrono::{Datelike, Duration as ChronoDuration, Local};
+
         let s = strings(self.settings.locale);
         let zh = self.settings.locale == Locale::ZhCn;
         let settings_scrollbar = self.settings_scroll.render_thin_scrollbar(is_dark);
 
-        let theme_options = [
-            (ThemeMode::Auto, s.theme_auto),
-            (ThemeMode::Light, s.theme_light),
-            (ThemeMode::Dark, s.theme_dark),
-        ];
+        let today = Local::now().date_naive();
+        let today_count = self.daily_mail_counts.get(&today).copied().unwrap_or(0);
+        let week_count: usize = (0..7)
+            .map(|d| {
+                let day = today - ChronoDuration::days(d);
+                self.daily_mail_counts.get(&day).copied().unwrap_or(0)
+            })
+            .sum();
+        let enabled_accounts = self.accounts.iter().filter(|a| a.enabled).count();
+
+        // Build 34-week GitHub-style contribution grid (Mon..Sun rows, newest week on right)
+        const HEATMAP_WEEKS: usize = 34;
+        let days_since_monday = today.weekday().num_days_from_monday() as i64;
+        let current_week_monday = today - ChronoDuration::days(days_since_monday);
+        let start_monday = current_week_monday - ChronoDuration::weeks((HEATMAP_WEEKS - 1) as i64);
+
+        let heat_color = |count: usize| -> Rgba {
+            match (count, is_dark) {
+                (0, _) => p.bg_field,
+                (1..=2, false) => rgb(0xC6EED8),
+                (3..=6, false) => rgb(0x7AD8A8),
+                (7..=14, false) => rgb(0x34B577),
+                (_, false) => rgb(0x168A5B),
+                (1..=2, true) => rgb(0x133A29),
+                (3..=6, true) => rgb(0x195B3D),
+                (7..=14, true) => rgb(0x1F8554),
+                (_, true) => rgb(0x22B573),
+            }
+        };
+
+        let month_label = |m: u32| -> &'static str {
+            if zh {
+                match m {
+                    1 => "1月", 2 => "2月", 3 => "3月", 4 => "4月",
+                    5 => "5月", 6 => "6月", 7 => "7月", 8 => "8月",
+                    9 => "9月", 10 => "10月", 11 => "11月", _ => "12月",
+                }
+            } else {
+                match m {
+                    1 => "Jan", 2 => "Feb", 3 => "Mar", 4 => "Apr",
+                    5 => "May", 6 => "Jun", 7 => "Jul", 8 => "Aug",
+                    9 => "Sep", 10 => "Oct", 11 => "Nov", _ => "Dec",
+                }
+            }
+        };
+
+        let heatmap_total: usize = (0..(HEATMAP_WEEKS * 7))
+            .map(|i| {
+                let d = start_monday + ChronoDuration::days(i as i64);
+                if d <= today {
+                    self.daily_mail_counts.get(&d).copied().unwrap_or(0)
+                } else {
+                    0
+                }
+            })
+            .sum();
+
+        let hover_summary = match self.heatmap_hovered {
+            Some((d, cnt)) => {
+                if zh {
+                    format!("{} · 收到 {} 封邮件", d.format("%Y-%m-%d"), cnt)
+                } else {
+                    format!("{} · {} emails", d.format("%Y-%m-%d"), cnt)
+                }
+            }
+            None => {
+                if zh {
+                    format!("近 {} 周共收到 {} 封邮件", HEATMAP_WEEKS, heatmap_total)
+                } else {
+                    format!("{heatmap_total} emails in the last {HEATMAP_WEEKS} weeks")
+                }
+            }
+        };
+
+        let interval_options: [(u64, &str); 4] = if zh {
+            [(15, "15秒"), (30, "30秒"), (60, "60秒"), (180, "3分钟")]
+        } else {
+            [(15, "15s"), (30, "30s"), (60, "60s"), (180, "3m")]
+        };
+        let active_secs = self.settings.default_poll_interval_secs;
+
+        let metric_card = |label: &'static str, value: String, sub: Option<String>| {
+            div()
+                .flex_1()
+                .min_w_0()
+                .px(px(14.0))
+                .py(px(12.0))
+                .rounded(px(10.0))
+                .bg(p.bg_subtle)
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.text_muted)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_baseline()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(20.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(value),
+                        )
+                        .when_some(sub, |el, s_txt| {
+                            el.child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(p.text_muted)
+                                    .child(s_txt),
+                            )
+                        }),
+                )
+        };
 
         div()
             .flex_1()
@@ -3422,8 +3547,8 @@ impl IMailApp {
                         div()
                             .w_full()
                             .min_h_full()
-                            .px(px(40.0))
-                            .py(px(30.0))
+                            .px(px(36.0))
+                            .py(px(28.0))
                             .flex()
                             .flex_col()
                             .items_center()
@@ -3440,344 +3565,303 @@ impl IMailApp {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(px(640.0))
+                                    .max_w(px(660.0))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(24.0))
-                    .child(
-                        div()
-                            .text_size(px(20.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child(s.settings_title),
-                    )
-                    // Section 1: Appearance (Auto / Light / Dark) & Language
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
-                                    .child(s.appearance_section),
-                            )
-                            .child(
-                                div()
-                                    .p(px(14.0))
-                                    .rounded(px(10.0))
-                                    .bg(p.bg_subtle)
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .p(px(3.0))
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_field)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.0))
-                                            .children(theme_options.into_iter().enumerate().map(|(ti, (mode, label))| {
-                                                let active = self.settings.theme == mode;
-                                                div()
-                                                    .id(SharedString::from(format!("set-theme-{ti}")))
-                                                    .px(px(12.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(if active { p.bg_surface } else { rgba(0x00000000) })
-                                                    .hover(|st| st.bg(if active { p.bg_surface } else { p.bg_hover }))
-                                                    .text_color(if active { p.text_primary } else { p.text_secondary })
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .child(label)
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        this.settings.theme = mode;
-                                                        this.theme_anim_epoch += 1;
-                                                        sync_component_theme(this.settings.theme, window, cx);
-                                                        let _ = this.db.save_settings(&this.settings);
-                                                        cx.notify();
-                                                    }))
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .p(px(3.0))
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_field)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(3.0))
-                                            .child(
-                                                div()
-                                                    .id("set-zh")
-                                                    .px(px(12.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(if zh { p.bg_surface } else { rgba(0x00000000) })
-                                                    .text_color(if zh { p.text_primary } else { p.text_secondary })
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .child("简体中文")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.settings.locale = Locale::ZhCn;
-                                                        let _ = this.db.save_settings(&this.settings);
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("set-en")
-                                                    .px(px(12.0))
-                                                    .py(px(6.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(if !zh { p.bg_surface } else { rgba(0x00000000) })
-                                                    .text_color(if !zh { p.text_primary } else { p.text_secondary })
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .child("English")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.settings.locale = Locale::EnUs;
-                                                        let _ = this.db.save_settings(&this.settings);
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    // Section 1.5: Realtime IMAP IDLE & Auto-Sync
-                    .child({
-                        let interval_options: [(u64, &str); 4] = if zh {
-                            [(15, "15 秒"), (30, "30 秒"), (60, "60 秒"), (180, "3 分钟")]
-                        } else {
-                            [(15, "15s"), (30, "30s"), (60, "60s"), (180, "3m")]
-                        };
-                        let active_secs = self.settings.default_poll_interval_secs;
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
-                                    .child(s.sync_realtime_section),
-                            )
-                            .child(
-                                div()
-                                    .p(px(14.0))
-                                    .rounded(px(10.0))
-                                    .bg(p.bg_subtle)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(14.0))
+                                    .gap(px(18.0))
+                                    // Top Header + Manage Accounts CTA
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(16.0))
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(p.text_primary)
-                                                            .child(s.sync_idle_label),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .text_color(p.text_muted)
-                                                            .child(s.sync_idle_desc),
-                                                    ),
+                                                    .text_size(px(20.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(p.text_primary)
+                                                    .child(s.settings_title),
                                             )
                                             .child(
                                                 div()
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(p.accent_green_soft)
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .flex_shrink_0()
-                                                    .child(
-                                                        div()
-                                                            .size(px(6.0))
-                                                            .rounded(px(999.0))
-                                                            .bg(p.accent_green),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(p.accent_green)
-                                                            .child(if zh { "实时运行中" } else { "Active" }),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(16.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.0))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(p.text_primary)
-                                                            .child(s.sync_interval_label),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .text_color(p.text_muted)
-                                                            .child(s.sync_interval_desc),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .p(px(3.0))
+                                                    .id("btn-open-accounts-mgr")
+                                                    .px(px(12.0))
+                                                    .py(px(7.0))
                                                     .rounded(px(8.0))
-                                                    .bg(p.bg_field)
+                                                    .bg(p.bg_subtle)
+                                                    .hover(|st| st.bg(p.bg_hover))
+                                                    .active(|st| st.bg(p.bg_selected))
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(3.0))
-                                                    .flex_shrink_0()
-                                                    .children(interval_options.into_iter().enumerate().map(|(ii, (secs, label))| {
-                                                        let active = active_secs == secs;
+                                                    .gap(px(7.0))
+                                                    .cursor_pointer()
+                                                    .child(lucide_icon(IconName::Mail, 14.0, p.text_secondary))
+                                                    .child(
                                                         div()
-                                                            .id(SharedString::from(format!("set-poll-{ii}")))
-                                                            .px(px(10.0))
-                                                            .py(px(5.0))
-                                                            .rounded(px(6.0))
-                                                            .bg(if active { p.bg_surface } else { rgba(0x00000000) })
-                                                            .hover(|st| st.bg(if active { p.bg_surface } else { p.bg_hover }))
-                                                            .text_color(if active { p.text_primary } else { p.text_secondary })
-                                                            .text_size(px(12.0))
+                                                            .text_size(px(12.5))
                                                             .font_weight(FontWeight::MEDIUM)
-                                                            .cursor_pointer()
-                                                            .child(label)
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.settings.default_poll_interval_secs = secs;
-                                                                let _ = this.db.save_settings(&this.settings);
-                                                                this.sync_manager.set_poll_interval_secs(secs);
-                                                                this.show_toast(
-                                                                    true,
-                                                                    if zh {
-                                                                        format!("自动检查频率已更新为 {label}")
-                                                                    } else {
-                                                                        format!("Sync interval updated to {label}")
-                                                                    },
-                                                                    cx,
-                                                                );
-                                                                cx.notify();
-                                                            }))
+                                                            .text_color(p.text_primary)
+                                                            .child(if zh { "管理账号" } else { "Manage Accounts" }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.0))
+                                                            .py(px(1.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(p.bg_field)
+                                                            .text_size(px(11.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_secondary)
+                                                            .child(self.accounts.len().to_string()),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_accounts_dialog = true;
+                                                        cx.notify();
                                                     })),
                                             ),
                                     )
+                                    // Section 1: KPI Metrics Strip
                                     .child(
                                         div()
                                             .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(16.0))
+                                            .gap(px(10.0))
+                                            .child(metric_card(
+                                                if zh { "已连接账号" } else { "Accounts" },
+                                                self.accounts.len().to_string(),
+                                                Some(if zh {
+                                                    format!("{enabled_accounts} 启用")
+                                                } else {
+                                                    format!("{enabled_accounts} active")
+                                                }),
+                                            ))
+                                            .child(metric_card(
+                                                if zh { "今日收件" } else { "Today" },
+                                                today_count.to_string(),
+                                                None,
+                                            ))
+                                            .child(metric_card(
+                                                if zh { "近 7 天" } else { "Last 7d" },
+                                                week_count.to_string(),
+                                                None,
+                                            ))
+                                            .child(metric_card(
+                                                if zh { "全部邮件" } else { "Total Mail" },
+                                                self.counts.3.to_string(),
+                                                None,
+                                            )),
+                                    )
+                                    // Section 2: GitHub-Style Mail Activity Heatmap
+                                    .child(
+                                        div()
+                                            .p(px(16.0))
+                                            .rounded(px(12.0))
+                                            .bg(p.bg_subtle)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(10.0))
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
+                                                    .items_center()
+                                                    .justify_between()
                                                     .child(
                                                         div()
-                                                            .text_size(px(13.0))
+                                                            .text_size(px(12.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(p.text_primary)
-                                                            .child(s.notifications_label),
+                                                            .child(if zh { "收件热力图" } else { "Mail Activity" }),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(11.5))
                                                             .text_color(p.text_muted)
-                                                            .child(s.notifications_desc),
+                                                            .child(hover_summary),
                                                     ),
                                             )
+                                            // Month headers row
                                             .child(
-                                                Self::render_flat_switch(
-                                                    "toggle-notifications",
-                                                    self.settings.notifications_enabled,
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let next = !this.settings.notifications_enabled;
-                                                    this.settings.notifications_enabled = next;
-                                                    let _ = this.db.save_settings(&this.settings);
-                                                    this.show_toast(
-                                                        true,
-                                                        if next {
-                                                            if zh { "已开启新邮件系统弹窗通知" } else { "Desktop notifications enabled" }
-                                                        } else {
-                                                            if zh { "已关闭新邮件系统弹窗通知" } else { "Desktop notifications muted" }
-                                                        },
-                                                        cx,
-                                                    );
-                                                    cx.notify();
-                                                })),
-                                            ),
-                                    ),
-                            )
-                    })
-                    // Section 2: System Startup & Background Tray Persistence
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
-                                    .child(s.system_behavior_section),
-                            )
-                            .child(
-                                div()
-                                    .p(px(14.0))
-                                    .rounded(px(10.0))
-                                    .bg(p.bg_subtle)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(14.0))
-                                    // Auto-start row
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(16.0))
+                                                div()
+                                                    .pl(px(24.0))
+                                                    .flex()
+                                                    .gap(px(3.0))
+                                                    .children((0..HEATMAP_WEEKS).map(|w| {
+                                                        let week_start = start_monday + ChronoDuration::weeks(w as i64);
+                                                        let prev_week_start = start_monday + ChronoDuration::weeks(w as i64 - 1);
+                                                        let show_month = w == 0 || week_start.month() != prev_week_start.month();
+                                                        div()
+                                                            .w(px(12.0))
+                                                            .h(px(14.0))
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_muted)
+                                                            .whitespace_nowrap()
+                                                            .child(if show_month {
+                                                                month_label(week_start.month())
+                                                            } else {
+                                                                ""
+                                                            })
+                                                    })),
+                                            )
+                                            // Heatmap grid: weekday labels + 34 week columns
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(18.0))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(3.0))
+                                                            .children((0..7).map(|r| {
+                                                                let lbl = match (r, zh) {
+                                                                    (0, true) => "一",
+                                                                    (2, true) => "三",
+                                                                    (4, true) => "五",
+                                                                    (0, false) => "M",
+                                                                    (2, false) => "W",
+                                                                    (4, false) => "F",
+                                                                    _ => "",
+                                                                };
+                                                                div()
+                                                                    .h(px(12.0))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(p.text_muted)
+                                                                    .child(lbl)
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .gap(px(3.0))
+                                                            .children((0..HEATMAP_WEEKS).map(|w| {
+                                                                div()
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(3.0))
+                                                                    .children((0..7).map(|d| {
+                                                                        let date = start_monday
+                                                                            + ChronoDuration::weeks(w as i64)
+                                                                            + ChronoDuration::days(d as i64);
+                                                                        if date > today {
+                                                                            return div()
+                                                                                .size(px(12.0))
+                                                                                .into_any_element();
+                                                                        }
+                                                                        let cnt = self
+                                                                            .daily_mail_counts
+                                                                            .get(&date)
+                                                                            .copied()
+                                                                            .unwrap_or(0);
+                                                                        let color = heat_color(cnt);
+                                                                        div()
+                                                                            .id(SharedString::from(format!("hm-{w}-{d}")))
+                                                                            .size(px(12.0))
+                                                                            .rounded(px(2.5))
+                                                                            .bg(color)
+                                                                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                                                                if *hovered {
+                                                                                    this.heatmap_hovered = Some((date, cnt));
+                                                                                    cx.notify();
+                                                                                }
+                                                                            }))
+                                                                            .into_any_element()
+                                                                    }))
+                                                            })),
+                                                    ),
+                                            )
+                                            // Legend row
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
+                                                    .gap(px(4.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_muted)
+                                                            .mr(px(2.0))
+                                                            .child(if zh { "少" } else { "Less" }),
+                                                    )
+                                                    .children([0usize, 1, 4, 10, 16].into_iter().map(|lvl| {
+                                                        div()
+                                                            .size(px(10.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(heat_color(lvl))
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.0))
+                                                            .text_color(p.text_muted)
+                                                            .ml(px(2.0))
+                                                            .child(if zh { "多" } else { "More" }),
+                                                    ),
+                                            ),
+                                    )
+                                    // Section 3: Compact Preferences
+                                    .child(
+                                        div()
+                                            .px(px(16.0))
+                                            .py(px(12.0))
+                                            .rounded(px(12.0))
+                                            .bg(p.bg_subtle)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(12.0))
+                                            // Poll fallback interval
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_primary)
+                                                            .child(if zh { "轮询保底频率" } else { "Fallback Sync Interval" }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .p(px(2.5))
+                                                            .rounded(px(7.0))
+                                                            .bg(p.bg_field)
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(2.0))
+                                                            .children(interval_options.into_iter().enumerate().map(|(ii, (secs, label))| {
+                                                                let active = active_secs == secs;
+                                                                div()
+                                                                    .id(SharedString::from(format!("set-poll-{ii}")))
+                                                                    .px(px(9.0))
+                                                                    .py(px(4.0))
+                                                                    .rounded(px(5.0))
+                                                                    .bg(if active { p.bg_surface } else { rgba(0x00000000) })
+                                                                    .hover(|st| st.bg(if active { p.bg_surface } else { p.bg_hover }))
+                                                                    .text_color(if active { p.text_primary } else { p.text_secondary })
+                                                                    .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .cursor_pointer()
+                                                                    .child(label)
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.settings.default_poll_interval_secs = secs;
+                                                                        let _ = this.db.save_settings(&this.settings);
+                                                                        this.sync_manager.set_poll_interval_secs(secs);
+                                                                        cx.notify();
+                                                                    }))
+                                                            })),
+                                                    ),
+                                            )
+                                            // Auto-start
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
                                                     .child(
                                                         div()
                                                             .text_size(px(13.0))
@@ -3786,54 +3870,33 @@ impl IMailApp {
                                                             .child(s.auto_start_label),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .text_color(p.text_muted)
-                                                            .child(s.auto_start_desc),
+                                                        Self::render_flat_switch(
+                                                            "toggle-autostart",
+                                                            self.settings.auto_start_enabled,
+                                                            p,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let next = !this.settings.auto_start_enabled;
+                                                            match platform_windows::set_auto_start_enabled(next) {
+                                                                Ok(_) => {
+                                                                    this.settings.auto_start_enabled = next;
+                                                                    let _ = this.db.save_settings(&this.settings);
+                                                                }
+                                                                Err(e) => {
+                                                                    this.show_toast(false, format!("开机自启设置失败: {e}"), cx);
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        })),
                                                     ),
                                             )
-                                            .child(
-                                                Self::render_flat_switch(
-                                                    "toggle-autostart",
-                                                    self.settings.auto_start_enabled,
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let next = !this.settings.auto_start_enabled;
-                                                    match platform_windows::set_auto_start_enabled(next) {
-                                                        Ok(_) => {
-                                                            this.settings.auto_start_enabled = next;
-                                                            let _ = this.db.save_settings(&this.settings);
-                                                            this.show_toast(
-                                                                true,
-                                                                if next {
-                                                                    "已开启 Windows 开机自动启动"
-                                                                } else {
-                                                                    "已关闭开机自动启动"
-                                                                },
-                                                                cx,
-                                                            );
-                                                        }
-                                                        Err(e) => {
-                                                            this.show_toast(false, format!("开机自启设置失败: {e}"), cx);
-                                                        }
-                                                    }
-                                                    cx.notify();
-                                                })),
-                                            ),
-                                    )
-                                    // Tray background persistence row
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(16.0))
+                                            // Tray on close
                                             .child(
                                                 div()
                                                     .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
                                                     .child(
                                                         div()
                                                             .text_size(px(13.0))
@@ -3842,307 +3905,399 @@ impl IMailApp {
                                                             .child(s.tray_on_close_label),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .text_color(p.text_muted)
-                                                            .child(s.tray_on_close_desc),
+                                                        Self::render_flat_switch(
+                                                            "toggle-tray-close",
+                                                            self.settings.minimize_to_tray_on_close,
+                                                            p,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            let next = !this.settings.minimize_to_tray_on_close;
+                                                            this.settings.minimize_to_tray_on_close = next;
+                                                            this.minimize_to_tray_flag.store(next, Ordering::Relaxed);
+                                                            let _ = this.db.save_settings(&this.settings);
+                                                            cx.notify();
+                                                        })),
                                                     ),
-                                            )
-                                            .child(
-                                                Self::render_flat_switch(
-                                                    "toggle-tray-close",
-                                                    self.settings.minimize_to_tray_on_close,
-                                                    p,
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    let next = !this.settings.minimize_to_tray_on_close;
-                                                    this.settings.minimize_to_tray_on_close = next;
-                                                    this.minimize_to_tray_flag.store(next, Ordering::Relaxed);
-                                                    let _ = this.db.save_settings(&this.settings);
-                                                    this.show_toast(
-                                                        true,
-                                                        if next {
-                                                            "关闭窗口时将隐藏至系统托盘后台常驻"
-                                                        } else {
-                                                            "关闭窗口时将直接退出程序"
-                                                        },
-                                                        cx,
-                                                    );
-                                                    cx.notify();
-                                                })),
                                             ),
-                                    ),
-                            ),
-                    )
-                    // Section 3: Connected Accounts
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_muted)
-                                            .child(s.accounts_section),
                                     )
+                                    // Section 4: Compact Data & Maintenance
                                     .child(
                                         div()
-                                            .id("settings-add-acc")
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(px(7.0))
-                                            .bg(p.accent_green)
-                                            .hover(|st| st.bg(p.accent_green_hover))
-                                            .active(|st| st.bg(p.accent_green_hover))
-                                            .text_color(rgb(0xFFFFFF))
-                                            .text_size(px(12.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .cursor_pointer()
-                                            .child(format!("+ {}", s.add_account))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_add_dialog = true;
-                                                this.dialog_status = None;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .when(self.accounts.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .p(px(18.0))
-                                        .rounded(px(10.0))
-                                        .bg(p.bg_subtle)
-                                        .text_size(px(13.0))
-                                        .text_color(p.text_muted)
-                                        .child(if zh {
-                                            "当前没有已连接的邮箱账号。点击右上角「+ 添加邮箱」配置 QQ、Gmail、Outlook 或企业 IMAP。"
-                                        } else {
-                                            "No connected accounts yet. Click '+ Add Account' to connect QQ, Gmail, Outlook, or IMAP."
-                                        }),
-                                )
-                            })
-                            .children(self.accounts.iter().enumerate().map(|(ai, acc)| {
-                                let aid_toggle = acc.id.clone();
-                                let aid_del = acc.id.clone();
-                                let enabled = acc.enabled;
-                                let cred_ref = acc.credential_ref.clone();
-                                div()
-                                    .px(px(14.0))
-                                    .py(px(11.0))
-                                    .rounded(px(10.0))
-                                    .bg(p.bg_subtle)
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
+                                            .px(px(16.0))
+                                            .py(px(12.0))
+                                            .rounded(px(12.0))
+                                            .bg(p.bg_subtle)
                                             .flex()
                                             .items_center()
-                                            .gap(px(10.0))
-                                            .min_w_0()
-                                            .child(sync_status_dot(&acc.sync_state, p))
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap(px(12.0))
                                             .child(
                                                 div()
                                                     .flex()
                                                     .flex_col()
+                                                    .gap(px(2.0))
                                                     .min_w_0()
                                                     .child(
                                                         div()
-                                                            .text_size(px(13.0))
+                                                            .text_size(px(12.5))
                                                             .font_weight(FontWeight::MEDIUM)
                                                             .text_color(p.text_primary)
                                                             .truncate()
-                                                            .child(acc.email.clone()),
+                                                            .child(format!("{}", self.data_dir.display())),
                                                     )
                                                     .child(
                                                         div()
                                                             .text_size(px(11.5))
                                                             .text_color(p.text_muted)
-                                                            .truncate()
-                                                            .child(format!("{}:{} · TLS", acc.server.imap_host, acc.server.imap_port)),
+                                                            .child(if zh {
+                                                                format!("本地数据库 {}", format_bytes(self.db.db_size_bytes()))
+                                                            } else {
+                                                                format!("Local DB {}", format_bytes(self.db.db_size_bytes()))
+                                                            }),
                                                     ),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .flex_shrink_0()
-                                            .child(
-                                                div()
-                                                    .id(SharedString::from(format!("acc-en-{ai}")))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(if enabled { p.accent_green_soft } else { p.bg_field })
-                                                    .text_color(if enabled { p.accent_green } else { p.text_muted })
-                                                    .text_size(px(11.5))
-                                                    .cursor_pointer()
-                                                    .child(if enabled { "已启用" } else { "已停用" })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let next_enabled = !enabled;
-                                                        let _ = this.db.set_account_enabled(&aid_toggle, next_enabled);
-                                                        this.reload_all();
-                                                        if next_enabled {
-                                                            if let Some(acc) = this.accounts.iter().find(|a| a.id == aid_toggle).cloned() {
-                                                                this.sync_manager.spawn_account_actor(
-                                                                    &this.rt,
-                                                                    acc,
-                                                                    this.db.clone(),
-                                                                    this.creds.clone(),
-                                                                );
-                                                            }
-                                                        } else {
-                                                            this.sync_manager.stop_account_actor(&aid_toggle);
-                                                        }
-                                                        cx.notify();
-                                                    })),
                                             )
                                             .child(
                                                 div()
-                                                    .id(SharedString::from(format!("acc-del-{ai}")))
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(p.danger_soft)
-                                                    .text_color(p.danger)
-                                                    .text_size(px(11.5))
-                                                    .cursor_pointer()
-                                                    .child("删除")
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.sync_manager.stop_account_actor(&aid_del);
-                                                        let _ = this.creds.delete(&cred_ref);
-                                                        let _ = this.db.delete_account(&aid_del);
-                                                        this.selected_message_id = None;
-                                                        this.selected_detail = None;
-                                                        this.reload_all();
-                                                        this.show_toast(true, "已移除账号与本地凭据", cx);
-                                                        cx.notify();
-                                                    })),
-                                            ),
-                                    )
-                            })),
-                    )
-                    // Section 4: Persistent Storage & Redacted Diagnostics
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_muted)
-                                    .child(s.storage_diag_section),
-                            )
-                            .child(
-                                div()
-                                    .p(px(16.0))
-                                    .rounded(px(10.0))
-                                    .bg(p.bg_subtle)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(4.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.5))
-                                                    .text_color(p.text_primary)
-                                                    .child(format!("持久化数据目录（升级/降级/卸载不丢失）: {}", self.data_dir.display())),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .text_color(p.text_muted)
-                                                    .child(format!(
-                                                        "本地数据库 {} · 已索引 {} 封邮件",
-                                                        format_bytes(self.db.db_size_bytes()),
-                                                        self.counts.3
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .id("btn-export-diag")
-                                                    .px(px(12.0))
-                                                    .py(px(7.0))
-                                                    .rounded(px(7.0))
-                                                    .bg(p.bg_field)
-                                                    .hover(|st| st.bg(p.bg_hover))
-                                                    .active(|st| st.bg(p.bg_selected))
-                                                    .text_color(p.text_primary)
-                                                    .text_size(px(12.0))
-                                                    .cursor_pointer()
-                                                    .child(s.export_diagnostics)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.export_redacted_diagnostics(cx);
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("btn-clear-mail-cache")
-                                                    .px(px(12.0))
-                                                    .py(px(7.0))
-                                                    .rounded(px(7.0))
-                                                    .bg(p.bg_field)
-                                                    .hover(|st| st.bg(p.bg_hover))
-                                                    .active(|st| st.bg(p.bg_selected))
-                                                    .text_color(p.text_primary)
-                                                    .text_size(px(12.0))
-                                                    .cursor_pointer()
-                                                    .child(s.clear_mail_cache)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.confirm_modal = Some(ConfirmModalKind::ClearMailCache);
-                                                        this.confirm_checked = false;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("btn-reset-defaults")
-                                                    .px(px(12.0))
-                                                    .py(px(7.0))
-                                                    .rounded(px(7.0))
-                                                    .bg(p.danger_soft)
-                                                    .hover(|st| st.bg(p.danger_soft))
-                                                    .text_color(p.danger)
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .cursor_pointer()
-                                                    .child(s.reset_defaults)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.confirm_modal = Some(ConfirmModalKind::ResetToDefaults);
-                                                        this.confirm_checked = false;
-                                                        cx.notify();
-                                                    })),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .id("btn-export-diag")
+                                                            .px(px(10.0))
+                                                            .py(px(6.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(p.bg_field)
+                                                            .hover(|st| st.bg(p.bg_hover))
+                                                            .active(|st| st.bg(p.bg_selected))
+                                                            .text_color(p.text_primary)
+                                                            .text_size(px(11.5))
+                                                            .cursor_pointer()
+                                                            .child(s.export_diagnostics)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.export_redacted_diagnostics(cx);
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-clear-mail-cache")
+                                                            .px(px(10.0))
+                                                            .py(px(6.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(p.bg_field)
+                                                            .hover(|st| st.bg(p.bg_hover))
+                                                            .active(|st| st.bg(p.bg_selected))
+                                                            .text_color(p.text_primary)
+                                                            .text_size(px(11.5))
+                                                            .cursor_pointer()
+                                                            .child(s.clear_mail_cache)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.confirm_modal = Some(ConfirmModalKind::ClearMailCache);
+                                                                this.confirm_checked = false;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("btn-reset-defaults")
+                                                            .px(px(10.0))
+                                                            .py(px(6.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(p.danger_soft)
+                                                            .hover(|st| st.bg(p.danger_soft))
+                                                            .text_color(p.danger)
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .cursor_pointer()
+                                                            .child(s.reset_defaults)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.confirm_modal = Some(ConfirmModalKind::ResetToDefaults);
+                                                                this.confirm_checked = false;
+                                                                cx.notify();
+                                                            })),
+                                                    ),
                                             ),
                                     ),
                             ),
                     ),
+            )
+            .when_some(settings_scrollbar, |el, bar| el.child(bar))
+    }
+
+    /// Dedicated large scrollable Account Manager modal (scales smoothly to 99+ accounts).
+    fn render_accounts_dialog(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+        let s = strings(self.settings.locale);
+        let zh = self.settings.locale == Locale::ZhCn;
+
+        div()
+            .id("accounts-modal-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(40.0))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(p.bg_modal_scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .id("accounts-modal-card")
+                    .occlude()
+                    .w_full()
+                    .max_w(px(640.0))
+                    .h_full()
+                    .max_h(px(560.0))
+                    .p(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(p.bg_surface)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(if zh { "管理邮箱账号" } else { "Manage Accounts" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(7.0))
+                                            .py(px(1.5))
+                                            .rounded(px(999.0))
+                                            .bg(p.bg_field)
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_secondary)
+                                            .child(self.accounts.len().to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("accounts-modal-add")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(7.0))
+                                            .bg(p.accent_green)
+                                            .hover(|st| st.bg(p.accent_green_hover))
+                                            .active(|st| st.bg(p.accent_green_hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_color(rgb(0xFFFFFF))
+                                            .text_size(px(12.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .child(lucide_icon(IconName::Plus, 13.0, rgb(0xFFFFFF)))
+                                            .child(s.add_account)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_add_dialog = true;
+                                                this.dialog_status = None;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("close-accounts-modal")
+                                            .size(px(28.0))
+                                            .rounded(px(7.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|st| st.bg(p.bg_hover))
+                                            .active(|st| st.bg(p.bg_selected))
+                                            .child(lucide_icon(IconName::X, 15.0, p.text_secondary))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_accounts_dialog = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    // Scrollable account list body
+                    .child(
+                        div()
+                            .id("accounts-modal-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .when(self.accounts.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .p(px(28.0))
+                                                .rounded(px(10.0))
+                                                .bg(p.bg_subtle)
+                                                .flex()
+                                                .flex_col()
+                                                .items_center()
+                                                .gap(px(8.0))
+                                                .child(lucide_icon(IconName::Mail, 22.0, p.text_muted))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .text_color(p.text_muted)
+                                                        .child(if zh {
+                                                            "尚未连接任何邮箱账号，点击右上角「添加邮箱」开始。"
+                                                        } else {
+                                                            "No accounts connected yet. Click Add Account above."
+                                                        }),
+                                                ),
+                                        )
+                                    })
+                                    .children(self.accounts.iter().enumerate().map(|(ai, acc)| {
+                                        let aid_toggle = acc.id.clone();
+                                        let aid_del = acc.id.clone();
+                                        let enabled = acc.enabled;
+                                        let cred_ref = acc.credential_ref.clone();
+                                        div()
+                                            .px(px(14.0))
+                                            .py(px(11.0))
+                                            .rounded(px(10.0))
+                                            .bg(p.bg_subtle)
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .min_w_0()
+                                                    .child(sync_status_dot(&acc.sync_state, p))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .min_w_0()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_primary)
+                                                                    .truncate()
+                                                                    .child(acc.email.clone()),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(p.text_muted)
+                                                                    .truncate()
+                                                                    .child(format!(
+                                                                        "{} · {}:{}",
+                                                                        acc.provider.display_name(zh),
+                                                                        acc.server.imap_host,
+                                                                        acc.server.imap_port
+                                                                    )),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("acc-en-{ai}")))
+                                                            .px(px(10.0))
+                                                            .py(px(4.5))
+                                                            .rounded(px(6.0))
+                                                            .bg(if enabled { p.accent_green_soft } else { p.bg_field })
+                                                            .text_color(if enabled { p.accent_green } else { p.text_muted })
+                                                            .text_size(px(11.5))
+                                                            .cursor_pointer()
+                                                            .child(if enabled {
+                                                                if zh { "已启用" } else { "Active" }
+                                                            } else if zh {
+                                                                "已停用"
+                                                            } else {
+                                                                "Paused"
+                                                            })
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let next_enabled = !enabled;
+                                                                let _ = this.db.set_account_enabled(&aid_toggle, next_enabled);
+                                                                this.reload_all();
+                                                                if next_enabled {
+                                                                    if let Some(acc) = this.accounts.iter().find(|a| a.id == aid_toggle).cloned() {
+                                                                        this.sync_manager.spawn_account_actor(
+                                                                            &this.rt,
+                                                                            acc,
+                                                                            this.db.clone(),
+                                                                            this.creds.clone(),
+                                                                        );
+                                                                    }
+                                                                } else {
+                                                                    this.sync_manager.stop_account_actor(&aid_toggle);
+                                                                }
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(SharedString::from(format!("acc-del-{ai}")))
+                                                            .px(px(10.0))
+                                                            .py(px(4.5))
+                                                            .rounded(px(6.0))
+                                                            .bg(p.danger_soft)
+                                                            .text_color(p.danger)
+                                                            .text_size(px(11.5))
+                                                            .cursor_pointer()
+                                                            .child(if zh { "删除" } else { "Remove" })
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.sync_manager.stop_account_actor(&aid_del);
+                                                                let _ = this.creds.delete(&cred_ref);
+                                                                let _ = this.db.delete_account(&aid_del);
+                                                                this.selected_message_id = None;
+                                                                this.selected_detail = None;
+                                                                this.reload_all();
+                                                                this.show_toast(true, "已移除账号与本地凭据", cx);
+                                                                cx.notify();
+                                                            })),
+                                                    ),
+                                            )
+                                    })),
                             ),
                     ),
             )
-            .when_some(settings_scrollbar, |el, bar| el.child(bar))
     }
 
     /// High-risk & cache-clear confirmation modal with mandatory double-confirmation checkbox for factory reset.
@@ -5335,6 +5490,9 @@ impl Render for IMailApp {
             })
             .when_some(self.reader_context_menu.clone(), |el, menu| {
                 el.child(self.render_reader_context_menu(&menu, p, is_dark, window, cx))
+            })
+            .when(self.show_accounts_dialog, |el| {
+                el.child(self.render_accounts_dialog(p, cx))
             })
             .when(self.show_add_dialog, |el| {
                 el.child(self.render_add_account_dialog(p, cx))

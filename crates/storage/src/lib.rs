@@ -652,6 +652,26 @@ impl MailDatabase {
         Ok((inbox as usize, unread as usize, starred as usize, all as usize))
     }
 
+    /// Aggregates received email counts grouped by local calendar date for the past `days` days.
+    pub fn daily_mail_counts(
+        &self,
+        days: i64,
+    ) -> Result<std::collections::HashMap<chrono::NaiveDate, usize>> {
+        use chrono::{Duration, Local, TimeZone};
+        let cutoff = (Local::now() - Duration::days(days.max(1) + 2)).timestamp();
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT date_ts FROM messages WHERE date_ts >= ?1")?;
+        let mut rows = stmt.query(params![cutoff])?;
+        let mut counts = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let ts: i64 = row.get(0)?;
+            if let Some(dt) = Local.timestamp_opt(ts, 0).single() {
+                *counts.entry(dt.date_naive()).or_insert(0) += 1;
+            }
+        }
+        Ok(counts)
+    }
+
     /// Clears ONLY cached emails, attachments, and resets mailbox sync cursors.
     /// Preserves all configured accounts, credentials, and app settings!
     pub fn clear_mail_cache(&self) -> Result<()> {
