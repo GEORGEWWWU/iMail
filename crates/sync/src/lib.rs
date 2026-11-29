@@ -24,7 +24,7 @@ type ImapTlsSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStr
 
 #[derive(Debug, thiserror::Error)]
 #[error("Mail server rejected the credentials")]
-pub(crate) struct AuthenticationRejected;
+pub struct AuthenticationRejected;
 
 pub(crate) const INITIAL_SYNC_LIMIT: u32 = 40;
 const MIN_POLL_SECS: u64 = 15;
@@ -60,7 +60,9 @@ pub(crate) fn build_tls_connector() -> Result<TlsConnector> {
 
 fn needs_imap_id(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    lower.contains("163.com") || lower.contains("126.com") || lower.contains("yeah.net")
+    [".163.com", ".126.com", ".yeah.net"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
 }
 
 async fn force_refresh_secret(
@@ -168,7 +170,20 @@ async fn connect_imap_tls_once(
             .await
             .context("IMAP TLS handshake timed out")??;
 
-    let mut client = async_imap::Client::new(tls_stream);
+    authenticate_imap(tls_stream, &server.imap_host, email, auth_kind, secret).await
+}
+
+async fn authenticate_imap<T>(
+    stream: T,
+    host: &str,
+    email: &str,
+    auth_kind: AuthKind,
+    secret: &StoredSecret,
+) -> Result<async_imap::Session<T>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    let mut client = async_imap::Client::new(stream);
     read_imap_greeting(&mut client).await?;
     let mut session = match auth_kind {
         AuthKind::OAuth2XOAuth2 => {
@@ -182,7 +197,7 @@ async fn connect_imap_tls_once(
             )
             .await
             .context("XOAUTH2 authentication timed out")?
-            .map_err(|(e, _)| login_error(e, "XOAUTH2"))?
+            .map_err(|(e, _)| login_error(e, "XOAUTH2", host))?
         }
         AuthKind::AppPassword | AuthKind::ImapAuthCode => tokio::time::timeout(
             Duration::from_secs(15),
@@ -190,12 +205,12 @@ async fn connect_imap_tls_once(
         )
         .await
         .context("IMAP login timed out")?
-        .map_err(|(e, _)| login_error(e, "IMAP LOGIN"))?,
+        .map_err(|(e, _)| login_error(e, "IMAP LOGIN", host))?,
     };
 
-    // NetEase 163/126/yeah.net requires RFC 2971 IMAP ID before SELECT INBOX.
-    if needs_imap_id(&server.imap_host) {
-        let _ = tokio::time::timeout(
+    // NetEase uses RFC 2971 client identification before granting inbox access.
+    if needs_imap_id(host) {
+        let id = tokio::time::timeout(
             Duration::from_secs(5),
             session.id([
                 ("name", Some("iMail")),
@@ -205,6 +220,13 @@ async fn connect_imap_tls_once(
         )
         .await
         .context("IMAP ID timed out")?;
+        if auth_kind == AuthKind::ImapAuthCode
+            && ["imap.163.com", "imap.126.com", "imap.yeah.net"]
+                .iter()
+                .any(|official_host| host.eq_ignore_ascii_case(official_host))
+        {
+            id.context("NetEase IMAP ID failed")?;
+        }
     }
 
     Ok(session)
@@ -238,6 +260,19 @@ pub async fn test_imap_connection(
     auth_kind: AuthKind,
     secret_str: &str,
 ) -> Result<String> {
+    let (exists, uid_validity) = verify_imap_inbox(server, email, auth_kind, secret_str).await?;
+    Ok(format!(
+        "TLS 连接成功 · INBOX 共 {exists} 封邮件 (UIDVALIDITY={})",
+        uid_validity.unwrap_or(0)
+    ))
+}
+
+pub async fn verify_imap_inbox(
+    server: &ServerConfig,
+    email: &str,
+    auth_kind: AuthKind,
+    secret_str: &str,
+) -> Result<(u32, Option<u32>)> {
     let secret = StoredSecret {
         username: email.to_string(),
         secret: secret_str.to_string(),
@@ -248,13 +283,8 @@ pub async fn test_imap_connection(
     };
     let mut session = connect_imap_tls(server, email, auth_kind, &secret).await?;
     let mbox = examine_inbox(&mut session).await?;
-    let summary = format!(
-        "TLS 连接成功 · INBOX 共 {} 封邮件 (UIDVALIDITY={})",
-        mbox.exists,
-        mbox.uid_validity.unwrap_or(0)
-    );
     let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
-    Ok(summary)
+    Ok((mbox.exists, mbox.uid_validity))
 }
 
 #[derive(Debug, Clone)]
@@ -554,7 +584,7 @@ where
     Ok((synced, new_notices))
 }
 
-fn login_error(error: async_imap::error::Error, command: &str) -> anyhow::Error {
+fn login_error(error: async_imap::error::Error, command: &str, host: &str) -> anyhow::Error {
     match error {
         async_imap::error::Error::No(reason) => {
             let lower = reason.to_ascii_lowercase();
@@ -566,6 +596,8 @@ fn login_error(error: async_imap::error::Error, command: &str) -> anyhow::Error 
             ]
             .iter()
             .any(|marker| lower.contains(marker))
+                || (needs_imap_id(host)
+                    && (lower.starts_with("login fail") || lower.starts_with("authentication failed")))
             {
                 return AuthenticationRejected.into();
             }
@@ -586,11 +618,19 @@ fn classify_sync_error(err: &anyhow::Error) -> SyncState {
     }
 }
 
-async fn examine_inbox(session: &mut ImapTlsSession) -> Result<async_imap::types::Mailbox> {
+async fn examine_inbox<T>(session: &mut async_imap::Session<T>) -> Result<async_imap::types::Mailbox>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
     tokio::time::timeout(Duration::from_secs(20), session.examine("INBOX"))
         .await
         .context("EXAMINE INBOX timed out")?
-        .map_err(|_| anyhow::anyhow!("Could not open INBOX"))
+        .map_err(|error| match error {
+            async_imap::error::Error::No(reason) | async_imap::error::Error::Bad(reason) => {
+                anyhow::anyhow!("Could not open INBOX: {}", reason.trim())
+            }
+            _ => anyhow::anyhow!("Could not open INBOX"),
+        })
 }
 
 /// One-shot incremental UID sync for an account's INBOX and stores headers/bodies into SQLite.
@@ -1304,6 +1344,62 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn netease_authenticates_and_identifies_before_opening_inbox_read_only() {
+        let (stream, server) = duplex(4096);
+        let mut server = BufReader::new(server);
+        let email = "user@126.com";
+        let secret = StoredSecret {
+            username: email.into(),
+            secret: "ABCDEFGHIJKLMNOP".into(),
+            refresh_token: None,
+            expires_at_ts: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    let mut session = authenticate_imap(
+                        stream, "imap.126.com", email, AuthKind::ImapAuthCode, &secret,
+                    ).await.unwrap();
+                    let inbox = examine_inbox(&mut session).await.unwrap();
+                    assert_eq!(inbox.exists, 2);
+                    assert_eq!(inbox.uid_validity, Some(99));
+                },
+                async {
+                    server.write_all(b"* OK Coremail ready\r\n").await.unwrap();
+                    let tag = mock_command(&mut server, "LOGIN \"user@126.com\" \"ABCDEFGHIJKLMNOP\"").await;
+                    server.write_all(format!("{tag} OK Logged in\r\n").as_bytes()).await.unwrap();
+                    let tag = mock_command(&mut server, "ID (\"name\" \"iMail\" \"version\" \"1.0.0\" \"vendor\" \"iMail\")").await;
+                    server.write_all(format!("* ID NIL\r\n{tag} OK ID completed\r\n").as_bytes()).await.unwrap();
+                    let tag = mock_command(&mut server, "EXAMINE \"INBOX\"").await;
+                    server.write_all(format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 99] UID validity\r\n{tag} OK [READ-ONLY] Examine completed\r\n").as_bytes()).await.unwrap();
+                }
+            );
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn netease_policy_rejection_is_distinct_from_an_invalid_code() {
+        let (mut session, mut server) = mock_session().await;
+        tokio::join!(
+            async {
+                let error = examine_inbox(&mut session).await.unwrap_err();
+                assert!(error.to_string().contains("Unsafe Login"));
+                assert!(!error.is::<AuthenticationRejected>());
+            },
+            async {
+                let tag = mock_command(&mut server, "EXAMINE \"INBOX\"").await;
+                server.write_all(format!("{tag} NO Unsafe Login\r\n").as_bytes()).await.unwrap();
+            }
+        );
+        let error = login_error(
+            async_imap::error::Error::No("LOGIN failed".into()), "IMAP LOGIN", "imap.163.com",
+        );
+        assert!(error.is::<AuthenticationRejected>());
+    }
+
     #[test]
     fn initial_seq_range_uses_sequence_numbers() {
         assert_eq!(initial_seq_range(0, 40), "1:*");
@@ -1339,6 +1435,8 @@ mod tests {
         assert!(needs_imap_id("imap.163.com"));
         assert!(needs_imap_id("IMAP.126.COM"));
         assert!(needs_imap_id("imap.yeah.net"));
+        assert!(needs_imap_id("imaphz.qiye.163.com"));
+        assert!(!needs_imap_id("imap.163.com.example.com"));
         assert!(!needs_imap_id("imap.qq.com"));
         assert!(!needs_imap_id("imap.gmail.com"));
     }

@@ -202,6 +202,7 @@ impl MailDatabase {
                 sync_state = excluded.sync_state,
                 enabled = excluded.enabled,
                 notifications_enabled = excluded.notifications_enabled,
+                credential_ref = excluded.credential_ref,
                 last_sync_at = excluded.last_sync_at",
             params![
                 account.id,
@@ -791,6 +792,11 @@ mod tests {
         };
         let inserted = db.upsert_message(&detail).unwrap();
         assert!(inserted);
+
+        let mut reauthorized = acc.clone();
+        reauthorized.credential_ref = "cred-replacement".into();
+        db.upsert_account(&reauthorized).unwrap();
+        assert_eq!(db.list_accounts().unwrap()[0].credential_ref, "cred-replacement");
 
         let (all, total) = db
             .query_messages(&MailQuery {

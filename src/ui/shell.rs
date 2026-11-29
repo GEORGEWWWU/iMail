@@ -451,6 +451,7 @@ pub struct IMailApp {
     oauth_authorizing: bool,
     dialog_status: Option<(bool, String)>,
     testing_connection: bool,
+    netease_verification: Option<Task<()>>,
 
     // Confirmation modal for sensitive / high-risk actions (with double-confirm checkbox)
     confirm_modal: Option<ConfirmModalKind>,
@@ -702,20 +703,19 @@ impl IMailApp {
         })
         .detach();
 
-        // Dynamically hide preset email suffix if user types `@` (e.g. `@foxmail.com`),
-        // and auto-switch NetEase IMAP host when user enters `@126.com` / `@yeah.net`.
-        cx.subscribe_in(&email_input, window, |this: &mut Self, state, event: &InputEvent, window, cx| {
+        // Update the displayed suffix when the user types a full address.
+        cx.subscribe(&email_input, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 if this.new_provider == ProviderKind::NetEase163 {
-                    let typed = state.read(cx).value().to_string();
-                    if typed.contains('@') {
-                        let target_host = providers::imap_host_for_email(ProviderKind::NetEase163, &typed);
-                        let current_host = this.host_input.read(cx).value().to_string();
-                        if current_host != target_host {
-                            this.host_input.update(cx, |s, cx| s.set_value(target_host, window, cx));
-                        }
-                    }
+                    this.dialog_status = None;
                 }
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&secret_input, |this: &mut Self, _, event: &InputEvent, cx| {
+            if this.new_provider == ProviderKind::NetEase163 && matches!(event, InputEvent::Change) {
+                this.dialog_status = None;
                 cx.notify();
             }
         })
@@ -793,6 +793,7 @@ impl IMailApp {
             oauth_authorizing: false,
             dialog_status: None,
             testing_connection: false,
+            netease_verification: None,
             confirm_modal: None,
             confirm_checked: false,
             toast: None,
@@ -1452,6 +1453,8 @@ impl IMailApp {
             (ProviderKind::Gmail, AuthKind::AppPassword, false) => "16-char Google App Password (spaces auto-stripped)",
             (ProviderKind::ICloud, AuthKind::AppPassword, true) => "xxxx-xxxx-xxxx-xxxx 格式 Apple App 专用密码",
             (ProviderKind::ICloud, AuthKind::AppPassword, false) => "xxxx-xxxx-xxxx-xxxx Apple App-Specific Password",
+            (ProviderKind::NetEase163, AuthKind::ImapAuthCode, true) => "16 位大写字母授权码",
+            (ProviderKind::NetEase163, AuthKind::ImapAuthCode, false) => "16 uppercase letters",
             (_, AuthKind::ImapAuthCode, true) => "16 位客户端授权码（非邮箱登录密码）",
             (_, AuthKind::ImapAuthCode, false) => "16-char IMAP authorization code",
             (_, AuthKind::AppPassword, true) => "邮箱密码或客户端专用密码",
@@ -1471,6 +1474,18 @@ impl IMailApp {
     }
 
     fn apply_provider_template(&mut self, kind: ProviderKind, window: &mut Window, cx: &mut Context<Self>) {
+        let was_netease = self.new_provider == ProviderKind::NetEase163;
+        let is_netease = kind == ProviderKind::NetEase163;
+        if is_netease && (was_netease || self.oauth_authorizing || self.testing_connection) {
+            return;
+        }
+        if was_netease || is_netease {
+            self.netease_verification = None;
+            self.secret_input.update(cx, |s, cx| {
+                s.set_value("", window, cx);
+                s.set_masked(is_netease, window, cx);
+            });
+        }
         self.new_provider = kind;
         let tpl = providers::template_for(kind);
         self.new_auth_kind = tpl.auth_kind;
@@ -1494,6 +1509,160 @@ impl IMailApp {
         self.port_input.update(cx, |s, cx| s.set_value(tpl.imap_port.to_string(), window, cx));
         self.dialog_status = None;
         cx.notify();
+    }
+
+    fn close_add_account_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_add_dialog = false;
+        if self.new_provider == ProviderKind::NetEase163 {
+            self.netease_verification = None;
+            self.secret_input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn verify_netease_account(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.netease_verification.is_some() {
+            return;
+        }
+        let zh = self.settings.locale == Locale::ZhCn;
+        let provider = ProviderKind::NetEase163;
+        let raw_email = self.email_input.read(cx).value();
+        let suffix = providers::template_for(provider).default_email_suffix;
+        let email = providers::resolve_full_email(&raw_email, suffix);
+        let Some(server) = providers::netease_imap_server(&email) else {
+            self.dialog_status = Some((false, if zh {
+                "请输入 163 前缀，或完整的 @163.com、@126.com、@yeah.net 地址。"
+            } else {
+                "Enter a 163 username or a full @163.com, @126.com, or @yeah.net address."
+            }.into()));
+            cx.notify();
+            return;
+        };
+        let auth_kind = AuthKind::ImapAuthCode;
+        let code = providers::normalize_imap_secret(provider, auth_kind, &self.secret_input.read(cx).value());
+        if code.len() != 16 || !code.bytes().all(|b| b.is_ascii_uppercase()) {
+            self.dialog_status = Some((false, if zh {
+                "请填写网易生成的 16 位大写字母授权码。"
+            } else {
+                "Enter the 16 uppercase letters in your NetEase authorization code."
+            }.into()));
+            cx.notify();
+            return;
+        }
+
+        let rt = self.rt.clone();
+        self.dialog_status = None;
+        self.netease_verification = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = rt
+                .spawn({
+                    let server = server.clone();
+                    let email = email.clone();
+                    let code = code.clone();
+                    async move { sync_engine::verify_imap_inbox(&server, &email, auth_kind, &code).await }
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.netease_verification = None;
+                this.dialog_status = match result {
+                    Ok(Ok(_)) if save => match this.save_netease_account(email, code, server, window, cx) {
+                        Ok(()) => None,
+                        Err(e) => Some((false, if zh {
+                            format!("保存账号失败：{e:#}")
+                        } else {
+                            format!("Could not save the account: {e:#}")
+                        })),
+                    },
+                    Ok(Ok((count, _))) => Some((true, if zh {
+                        format!("收件箱验证成功，共 {count} 封邮件。")
+                    } else {
+                        format!("Inbox verified. {count} messages.")
+                    })),
+                    Ok(Err(e)) if e.is::<sync_engine::AuthenticationRejected>() => Some((false, if zh {
+                        "网易拒绝了登录。请确认已开启 IMAP，并使用当前有效的客户端授权码。".into()
+                    } else {
+                        "NetEase rejected the login. Check that IMAP is enabled and the authorization code is current.".into()
+                    })),
+                    Ok(Err(e)) => Some((false, if zh {
+                        format!("无法验证网易收件箱：{e:#}")
+                    } else {
+                        format!("Could not verify the NetEase inbox: {e:#}")
+                    })),
+                    Err(e) => Some((false, if zh {
+                        format!("验证任务异常：{e}")
+                    } else {
+                        format!("Connection check failed: {e}")
+                    })),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn save_netease_account(
+        &mut self,
+        email: String,
+        code: String,
+        server: ServerConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let provider = ProviderKind::NetEase163;
+        let zh = self.settings.locale == Locale::ZhCn;
+        let existing = self.db.list_accounts()?.into_iter().find(|account| {
+            account.provider == provider && account.email.eq_ignore_ascii_case(&email)
+        });
+        let stored = StoredSecret {
+            username: email.clone(),
+            secret: code,
+            refresh_token: None,
+            expires_at_ts: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+        };
+        let new_ref = format!("cred-{}", uuid::Uuid::new_v4());
+        let old_ref = existing.as_ref().map(|account| account.credential_ref.clone());
+        let mut account = existing.unwrap_or_else(|| Account {
+            id: format!("acc-{}", uuid::Uuid::new_v4()),
+            provider,
+            display_name: provider.display_name(zh).into(),
+            email: email.clone(),
+            auth_kind: AuthKind::ImapAuthCode,
+            server: ServerConfig::default(),
+            sync_state: SyncState::Idle,
+            enabled: true,
+            notifications_enabled: true,
+            credential_ref: String::new(),
+            unread_count: 0,
+            last_sync_at: None,
+        });
+        account.credential_ref = new_ref.clone();
+        account.auth_kind = AuthKind::ImapAuthCode;
+        account.server.imap_host = server.imap_host;
+        account.server.imap_port = server.imap_port;
+        account.server.use_tls = server.use_tls;
+        account.sync_state = if account.enabled { SyncState::Idle } else { SyncState::Disabled };
+        self.creds.save(&new_ref, &stored)?;
+        if let Err(error) = self.db.upsert_account(&account) {
+            let _ = self.creds.delete(&new_ref);
+            return Err(error);
+        }
+        if account.enabled {
+            self.sync_in_flight = true;
+            self.sync_anim_epoch += 1;
+        }
+        self.sync_manager.spawn_account_actor(&self.rt, account, self.db.clone(), self.creds.clone());
+        if let Some(old_ref) = old_ref {
+            let _ = self.creds.delete(&old_ref);
+        }
+        self.close_add_account_dialog(window, cx);
+        self.reload_all();
+        self.show_toast(true, if zh {
+            format!("已保存 {email} 的授权码")
+        } else {
+            format!("Saved the authorization code for {email}")
+        }, cx);
+        Ok(())
     }
 
     fn export_redacted_diagnostics(&mut self, cx: &mut Context<Self>) {
@@ -5766,6 +5935,8 @@ impl IMailApp {
         let zh = self.settings.locale == Locale::ZhCn;
         let tpl = providers::template_for(self.new_provider);
         let is_outlook_direct = self.new_provider == ProviderKind::Outlook;
+        let is_netease = self.new_provider == ProviderKind::NetEase163;
+        let verifying_netease = self.netease_verification.is_some();
         let is_oauth = self.new_auth_kind == AuthKind::OAuth2XOAuth2;
         let needs_oauth_secret = is_oauth && providers::oauth_requires_client_secret(self.new_provider);
         let suffix_opt = tpl.default_email_suffix;
@@ -5826,10 +5997,9 @@ impl IMailApp {
             .items_center()
             .justify_center()
             .p(px(20.0))
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.show_add_dialog = false;
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.close_add_account_dialog(window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }))
             .child(
                 div()
@@ -5872,9 +6042,8 @@ impl IMailApp {
                                     .hover(|st| st.bg(p.bg_hover))
                                     .active(|st| st.bg(p.bg_selected))
                                     .child(lucide_icon(IconName::X, 15.0, p.text_secondary))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_add_dialog = false;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_add_account_dialog(window, cx);
                                     })),
                             ),
                     )
@@ -6305,7 +6474,7 @@ impl IMailApp {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.0))
-                                        .child(div().flex_1().min_w_0().child(Input::new(&self.email_input).appearance(false)))
+                                        .child(div().flex_1().min_w_0().child(Input::new(&self.email_input).appearance(false).disabled(verifying_netease)))
                                         .when_some(suffix_opt, |el, suffix| {
                                             let typed = self.email_input.read(cx).value();
                                             let hide_suffix = typed.contains('@');
@@ -6326,7 +6495,7 @@ impl IMailApp {
                                         }),
                                 ),
                         )
-                        .child(
+                        .when(!is_netease, |el| el.child(
                             div()
                                 .flex()
                                 .gap(px(10.0))
@@ -6387,7 +6556,7 @@ impl IMailApp {
                                                 .child(div().flex_1().child(Input::new(&self.port_input).appearance(false))),
                                         ),
                                 ),
-                        )
+                        ))
                         .child(
                             div()
                                 .flex()
@@ -6423,7 +6592,7 @@ impl IMailApp {
                                         .bg(p.bg_field)
                                         .flex()
                                         .items_center()
-                                        .child(div().flex_1().child(Input::new(&self.secret_input).appearance(false))),
+                                        .child(div().flex_1().child(Input::new(&self.secret_input).appearance(false).disabled(verifying_netease))),
                                 ),
                         )
                     })
@@ -6637,9 +6806,8 @@ impl IMailApp {
                                     .text_size(px(12.5))
                                     .cursor_pointer()
                                     .child(s.cancel)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_add_dialog = false;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_add_account_dialog(window, cx);
                                     })),
                             )
                             .when(!is_outlook_direct, |el| {
@@ -6655,8 +6823,12 @@ impl IMailApp {
                                         .text_color(p.text_primary)
                                         .text_size(px(12.5))
                                         .cursor_pointer()
-                                        .child(if self.testing_connection { "测试中…" } else { s.test_connection })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .child(if verifying_netease { if zh { "验证中…" } else { "Verifying…" } } else if self.testing_connection { "测试中…" } else { s.test_connection })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if is_netease {
+                                                this.verify_netease_account(false, window, cx);
+                                                return;
+                                            }
                                             let raw_email = this.email_input.read(cx).value().to_string();
                                             let email = providers::resolve_full_email(&raw_email, suffix_opt);
                                             let host = this.host_input.read(cx).value().trim().to_string();
@@ -6711,8 +6883,13 @@ impl IMailApp {
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .cursor_pointer()
-                                        .child(s.save_account)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                        .when(verifying_netease, |el| el.opacity(0.5))
+                                        .child(if is_netease { if zh { "连接邮箱" } else { "Connect" } } else { s.save_account })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if is_netease {
+                                                this.verify_netease_account(true, window, cx);
+                                                return;
+                                            }
                                             let raw_email = this.email_input.read(cx).value().to_string();
                                             let email = providers::resolve_full_email(&raw_email, suffix_opt);
                                             let host = this.host_input.read(cx).value().trim().to_string();

@@ -55,14 +55,19 @@ static OUTLOOK_LINKS: &[ProviderActionLink] = &[];
 
 static NETEASE_LINKS: &[ProviderActionLink] = &[
     ProviderActionLink {
-        label_zh: "打开网易 163 邮箱（设置 → POP3/SMTP/IMAP 获取授权密码）",
-        label_en: "Open NetEase 163 Mail Settings",
+        label_zh: "打开 163 邮箱",
+        label_en: "Open 163 Mail",
         url: "https://mail.163.com/",
     },
     ProviderActionLink {
-        label_zh: "打开网易 126 邮箱网页版",
-        label_en: "Open NetEase 126 Mail Web",
+        label_zh: "打开 126 邮箱",
+        label_en: "Open 126 Mail",
         url: "https://mail.126.com/",
+    },
+    ProviderActionLink {
+        label_zh: "网易授权码指引",
+        label_en: "NetEase authorization code guide",
+        url: "https://help.mail.126.com/faqDetail.do?code=d7a5dc8471cd0c0e8b4b8f4f8e49998b374173cfe9171305fa1ce630d7f67ac286624f309a1a7089",
     },
 ];
 
@@ -138,10 +143,10 @@ pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
             auth_kind: AuthKind::ImapAuthCode,
             supported_auth_kinds: AUTH_CODE_ONLY,
             default_email_suffix: Some("@163.com"),
-            email_placeholder_zh: "输入 163 前缀（填 @126.com / @yeah.net 自动切换服务器）",
-            email_placeholder_en: "163 prefix (full @126.com / @yeah.net auto-switches host)",
-            help_zh: "在网易邮箱「设置 → POP3/SMTP/IMAP」开启 IMAP 并生成 16 位客户端授权密码（已内置 RFC 2971 IMAP ID 防拦截）。",
-            help_en: "Enable IMAP in NetEase Mail settings and create a 16-char client auth password (RFC 2971 IMAP ID is sent automatically).",
+            email_placeholder_zh: "163 前缀，或完整的 126 / yeah.net 地址",
+            email_placeholder_en: "163 username or full 126 / yeah.net address",
+            help_zh: "在网易邮箱「设置 → POP3/SMTP/IMAP」开启 IMAP 服务并新增授权密码。",
+            help_en: "In NetEase Mail Settings → POP3/SMTP/IMAP, enable IMAP and create an authorization code.",
             action_links: NETEASE_LINKS,
         },
         ProviderKind::ICloud => ProviderTemplate {
@@ -189,23 +194,22 @@ pub fn resolve_full_email(raw_input: &str, default_suffix: Option<&str>) -> Stri
     }
 }
 
-/// Resolves the official IMAP host for an email address under a provider template.
-/// Notably handles NetEase multi-domain hosts (`imap.163.com`, `imap.126.com`, `imap.yeah.net`).
-pub fn imap_host_for_email(kind: ProviderKind, email: &str) -> &'static str {
-    if kind == ProviderKind::NetEase163 {
-        let domain = email
-            .split('@')
-            .nth(1)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        return match domain.as_str() {
-            "126.com" => "imap.126.com",
-            "yeah.net" => "imap.yeah.net",
-            _ => "imap.163.com",
-        };
+/// Routes a complete NetEase personal mailbox address to its official IMAP server.
+pub fn netease_imap_server(email: &str) -> Option<ServerConfig> {
+    let (username, domain) = email.split_once('@')?;
+    if username.is_empty() || username.contains(char::is_whitespace) {
+        return None;
     }
-    template_for(kind).imap_host
+    let host = match domain.to_ascii_lowercase().as_str() {
+        "163.com" => "imap.163.com",
+        "126.com" => "imap.126.com",
+        "yeah.net" => "imap.yeah.net",
+        _ => return None,
+    };
+    Some(ServerConfig {
+        imap_host: host.to_string(),
+        ..default_server_config(ProviderKind::NetEase163)
+    })
 }
 
 /// Normalizes a user-pasted IMAP credential according to provider format rules:
@@ -407,9 +411,20 @@ mod tests {
 
     #[test]
     fn resolves_netease_domain_hosts() {
-        assert_eq!(imap_host_for_email(ProviderKind::NetEase163, "a@163.com"), "imap.163.com");
-        assert_eq!(imap_host_for_email(ProviderKind::NetEase163, "a@126.com"), "imap.126.com");
-        assert_eq!(imap_host_for_email(ProviderKind::NetEase163, "a@yeah.net"), "imap.yeah.net");
+        for (email, host) in [
+            ("a@163.com", "imap.163.com"),
+            ("a@126.com", "imap.126.com"),
+            ("a@126.COM", "imap.126.com"),
+            ("a@yeah.net", "imap.yeah.net"),
+        ] {
+            let server = netease_imap_server(email).unwrap();
+            assert_eq!(server.imap_host, host);
+            assert_eq!(server.imap_port, 993);
+            assert!(server.use_tls);
+        }
+        for email in ["a@", "@126.com", "a b@126.com", "a@126.com@example.com", "a@example.com"] {
+            assert!(netease_imap_server(email).is_none());
+        }
     }
 
     #[test]
