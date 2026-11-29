@@ -1709,6 +1709,270 @@ impl IMailApp {
                             }))
                     })),
             )
+            .child({
+                use chrono::{Duration as ChronoDuration, Local};
+                let zh = self.settings.locale == Locale::ZhCn;
+                let today = Local::now().date_naive();
+                let today_count = self.daily_mail_counts.get(&today).copied().unwrap_or(0);
+                let mut max_7d = today_count.max(1);
+                let mut week_count = 0usize;
+                for d in 0..7 {
+                    let c = self
+                        .daily_mail_counts
+                        .get(&(today - ChronoDuration::days(d)))
+                        .copied()
+                        .unwrap_or(0);
+                    week_count += c;
+                    max_7d = max_7d.max(c);
+                }
+                let today_pct = if today_count == 0 {
+                    0.0
+                } else {
+                    ((today_count as f32 / max_7d as f32) * 100.0).clamp(10.0, 100.0)
+                };
+                let unread_pct = if unread_cnt == 0 || inbox_cnt == 0 {
+                    0.0
+                } else {
+                    ((unread_cnt as f32 / inbox_cnt as f32) * 100.0).clamp(8.0, 100.0)
+                };
+                let enabled_total = self.accounts.iter().filter(|a| a.enabled).count();
+                let online_count = self
+                    .accounts
+                    .iter()
+                    .filter(|a| {
+                        a.enabled
+                            && matches!(
+                                a.sync_state,
+                                SyncState::ConnectedIdle | SyncState::Idle | SyncState::Syncing
+                            )
+                    })
+                    .count();
+                let has_error = self
+                    .accounts
+                    .iter()
+                    .any(|a| a.enabled && matches!(a.sync_state, SyncState::Error(_) | SyncState::AuthExpired));
+                let (status_label, status_bg, status_fg, dot_color) = if self.accounts.is_empty() {
+                    (
+                        if zh { "未连接" } else { "Empty" },
+                        p.bg_field,
+                        p.text_muted,
+                        p.text_muted,
+                    )
+                } else if self.sync_in_flight {
+                    (
+                        if zh { "同步中" } else { "Sync" },
+                        p.bg_field,
+                        p.accent_blue,
+                        p.accent_blue,
+                    )
+                } else if has_error {
+                    (
+                        if zh { "异常" } else { "Error" },
+                        p.danger_soft,
+                        p.danger,
+                        p.danger,
+                    )
+                } else {
+                    (
+                        if zh { "在线" } else { "Live" },
+                        p.accent_green_soft,
+                        p.accent_green,
+                        p.accent_green,
+                    )
+                };
+
+                div()
+                    .id("sidebar-stats-card")
+                    .mb(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(p.bg_surface)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    // Card header: live dot + title + status pill + quick sync
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .size(px(6.0))
+                                            .rounded(px(999.0))
+                                            .bg(dot_color)
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .truncate()
+                                            .child(if zh { "收件概览" } else { "Overview" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(5.5))
+                                            .py(px(1.0))
+                                            .rounded(px(999.0))
+                                            .bg(status_bg)
+                                            .text_size(px(9.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(status_fg)
+                                            .flex_shrink_0()
+                                            .child(status_label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sidebar-card-sync")
+                                    .size(px(20.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|st| st.bg(p.bg_hover))
+                                    .active(|st| st.bg(p.bg_selected))
+                                    .child(lucide_icon(IconName::RefreshCw, 11.5, p.text_muted))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.trigger_sync_all(cx);
+                                    })),
+                            ),
+                    )
+                    // Subtle hairline divider
+                    .child(div().h(px(1.0)).w_full().bg(p.bg_field))
+                    // Row 1: Today's received emails + bar
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .flex_shrink_0()
+                                    .child(if zh { "今日" } else { "Day" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(4.5))
+                                    .rounded(px(999.0))
+                                    .bg(p.bg_field)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(today_pct / 100.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.accent_green),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .flex_shrink_0()
+                                    .child(if zh {
+                                        format!("{today_count} 封")
+                                    } else {
+                                        today_count.to_string()
+                                    }),
+                            ),
+                    )
+                    // Row 2: Unread emails + bar (clickable -> jump to Unread)
+                    .child(
+                        div()
+                            .id("sidebar-card-unread")
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .cursor_pointer()
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .text_size(px(10.5))
+                                    .text_color(p.text_muted)
+                                    .flex_shrink_0()
+                                    .child(if zh { "未读" } else { "New" }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(4.5))
+                                    .rounded(px(999.0))
+                                    .bg(p.bg_field)
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(relative(unread_pct / 100.0))
+                                            .rounded(px(999.0))
+                                            .bg(p.accent_blue),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .flex_shrink_0()
+                                    .child(if zh {
+                                        format!("{unread_cnt} 封")
+                                    } else {
+                                        unread_cnt.to_string()
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.nav = NavSection::Unread;
+                                this.page = 0;
+                                this.reload_messages();
+                                this.list_scroll.reset_to_top();
+                                cx.notify();
+                            })),
+                    )
+                    // Micro footer: online accounts & 7d total
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pt(px(1.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(if zh {
+                                        format!("账号 {online_count}/{enabled_total}")
+                                    } else {
+                                        format!("Acc {online_count}/{enabled_total}")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(p.text_muted)
+                                    .child(if zh {
+                                        format!("7日 {week_count}")
+                                    } else {
+                                        format!("7d {week_count}")
+                                    }),
+                            ),
+                    )
+            })
             .child(
                 div()
                     .id("sidebar-settings")
@@ -3453,17 +3717,6 @@ impl IMailApp {
             }
         };
 
-        let heatmap_total: usize = (0..(HEATMAP_WEEKS * 7))
-            .map(|i| {
-                let d = start_monday + ChronoDuration::days(i as i64);
-                if d <= today {
-                    self.daily_mail_counts.get(&d).copied().unwrap_or(0)
-                } else {
-                    0
-                }
-            })
-            .sum();
-
         let hover_summary = match self.heatmap_hovered {
             Some((d, cnt)) => {
                 if zh {
@@ -3474,9 +3727,9 @@ impl IMailApp {
             }
             None => {
                 if zh {
-                    format!("近 {} 周共收到 {} 封邮件", HEATMAP_WEEKS, heatmap_total)
+                    format!("{} · 今日收到 {} 封邮件", today.format("%Y-%m-%d"), today_count)
                 } else {
-                    format!("{heatmap_total} emails in the last {HEATMAP_WEEKS} weeks")
+                    format!("{} · {today_count} today", today.format("%Y-%m-%d"))
                 }
             }
         };
@@ -3733,8 +3986,15 @@ impl IMailApp {
                                                     )
                                                     .child(
                                                         div()
+                                                            .id("heatmap-cells-grid")
                                                             .flex()
                                                             .gap(px(3.0))
+                                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                                if !*hovered && this.heatmap_hovered.is_some() {
+                                                                    this.heatmap_hovered = None;
+                                                                    cx.notify();
+                                                                }
+                                                            }))
                                                             .children((0..HEATMAP_WEEKS).map(|w| {
                                                                 div()
                                                                     .flex()
@@ -3763,6 +4023,9 @@ impl IMailApp {
                                                                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                                                                 if *hovered {
                                                                                     this.heatmap_hovered = Some((date, cnt));
+                                                                                    cx.notify();
+                                                                                } else if this.heatmap_hovered.map(|(hd, _)| hd) == Some(date) {
+                                                                                    this.heatmap_hovered = None;
                                                                                     cx.notify();
                                                                                 }
                                                                             }))
@@ -4045,9 +4308,11 @@ impl IMailApp {
             .items_center()
             .justify_center()
             .p(px(24.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.show_accounts_dialog = false;
                 cx.stop_propagation();
-            })
+                cx.notify();
+            }))
             .child(
                 div()
                     .id("accounts-modal-card")
@@ -4384,9 +4649,12 @@ impl IMailApp {
             .items_center()
             .justify_center()
             .p(px(20.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.confirm_modal = None;
+                this.confirm_checked = false;
                 cx.stop_propagation();
-            })
+                cx.notify();
+            }))
             .child(
                 div()
                     .id("confirm-modal-card")
@@ -4671,9 +4939,11 @@ impl IMailApp {
             .items_center()
             .justify_center()
             .p(px(20.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.show_add_dialog = false;
                 cx.stop_propagation();
-            })
+                cx.notify();
+            }))
             .child(
                 div()
                     .id("add-account-modal-scroll")
