@@ -13,6 +13,7 @@ storage = { path = "../storage" }
 
 anyhow.workspace = true
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio"] }
+base64.workspace = true
 chrono.workspace = true
 futures-util = "0.3"
 imap-proto = "0.17"

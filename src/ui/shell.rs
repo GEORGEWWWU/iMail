@@ -4912,9 +4912,31 @@ impl IMailApp {
         let s = strings(self.settings.locale);
         let zh = self.settings.locale == Locale::ZhCn;
         let tpl = providers::template_for(self.new_provider);
+        let is_outlook_direct = self.new_provider == ProviderKind::Outlook;
         let is_oauth = self.new_auth_kind == AuthKind::OAuth2XOAuth2;
         let needs_oauth_secret = is_oauth && providers::oauth_requires_client_secret(self.new_provider);
         let suffix_opt = tpl.default_email_suffix;
+
+        let ms_logo_mark = |tile_sz: f32, gap_sz: f32| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(gap_sz))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(gap_sz))
+                        .child(div().size(px(tile_sz)).rounded(px(1.0)).bg(rgb(0xF25022)))
+                        .child(div().size(px(tile_sz)).rounded(px(1.0)).bg(rgb(0x7FBA00))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(gap_sz))
+                        .child(div().size(px(tile_sz)).rounded(px(1.0)).bg(rgb(0x00A4EF)))
+                        .child(div().size(px(tile_sz)).rounded(px(1.0)).bg(rgb(0xFFB900))),
+                )
+        };
 
         let all_providers = [
             ProviderKind::QqMail,
@@ -5031,176 +5053,485 @@ impl IMailApp {
                                     }))
                             })),
                     )
-                    .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(9.0))
-                            .bg(p.bg_subtle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(18.0))
-                                    .text_color(p.text_secondary)
-                                    .child(if zh { tpl.help_zh } else { tpl.help_en }),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .children(tpl.action_links.iter().enumerate().map(|(li, link)| {
-                                        let url = link.url;
-                                        let label = if zh { link.label_zh } else { link.label_en };
-                                        div()
-                                            .id(SharedString::from(format!("prov-link-{li}")))
-                                            .px(px(8.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(p.bg_field)
-                                            .hover(|st| st.bg(p.bg_hover))
-                                            .active(|st| st.bg(p.bg_selected))
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .cursor_pointer()
-                                            .child(
-                                                div()
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(p.accent_blue)
-                                                    .truncate()
-                                                    .child(label),
-                                            )
-                                            .child(lucide_icon(IconName::ArrowUpRight, 13.5, p.accent_blue))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                match platform_windows::open_external_url(url) {
-                                                    Ok(_) => this.show_toast(true, format!("已在默认浏览器打开: {url}"), cx),
-                                                    Err(e) => this.show_toast(false, format!("无法打开浏览器: {e}"), cx),
+                    .when(is_outlook_direct, |el| {
+                        el.child(
+                            div()
+                                .p(px(18.0))
+                                .rounded(px(12.0))
+                                .bg(p.bg_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap(px(14.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(12.0))
+                                        .child(
+                                            div()
+                                                .size(px(38.0))
+                                                .rounded(px(10.0))
+                                                .bg(p.bg_surface)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(ms_logo_mark(8.0, 2.0)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(14.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(p.text_primary)
+                                                        .child(if zh {
+                                                            "Microsoft 账户一键登录"
+                                                        } else {
+                                                            "Sign in with Microsoft"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_muted)
+                                                        .child("Outlook · Hotmail · Live · MSN · Microsoft 365"),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.5))
+                                        .text_color(p.text_secondary)
+                                        .child(if zh { tpl.help_zh } else { tpl.help_en }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .gap(px(6.0))
+                                        .child(field_tag(if zh { "微软官方授权" } else { "Official Sign-In" }))
+                                        .child(field_tag(if zh { "本机加密存储" } else { "Encrypted Locally" }))
+                                        .child(field_tag(if zh { "自动静默续期" } else { "Auto Token Refresh" })),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-microsoft-signin")
+                                        .h(px(40.0))
+                                        .px(px(16.0))
+                                        .rounded(px(9.0))
+                                        .bg(p.accent_green)
+                                        .hover(|st| st.bg(p.accent_green_hover))
+                                        .active(|st| st.bg(p.accent_green_hover))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(9.0))
+                                        .cursor_pointer()
+                                        .child(
+                                            div()
+                                                .size(px(20.0))
+                                                .rounded(px(4.5))
+                                                .bg(rgb(0xFFFFFF))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(ms_logo_mark(5.5, 1.5)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(13.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(0xFFFFFF))
+                                                .child(if self.oauth_authorizing {
+                                                    if zh {
+                                                        "正在等待 Microsoft 账户登录…"
+                                                    } else {
+                                                        "Waiting for Microsoft sign-in…"
+                                                    }
+                                                } else if zh {
+                                                    "使用 Microsoft 账户登录"
+                                                } else {
+                                                    "Sign in with Microsoft Account"
+                                                }),
+                                        )
+                                        .child(lucide_icon(IconName::ArrowUpRight, 14.0, rgb(0xFFFFFF)))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if this.oauth_authorizing {
+                                                return;
+                                            }
+                                            let zh = this.settings.locale == Locale::ZhCn;
+                                            this.oauth_authorizing = true;
+                                            this.dialog_status = Some((
+                                                true,
+                                                if zh {
+                                                    "已在系统浏览器打开微软官方登录页，请完成登录后返回 iMail…".into()
+                                                } else {
+                                                    "Opened Microsoft sign-in in your browser. Complete sign-in to return to iMail…".into()
+                                                },
+                                            ));
+                                            cx.notify();
+
+                                            let rt = this.rt.clone();
+                                            let hwnd = this.hwnd;
+                                            cx.spawn_in(window, async move |this, cx| {
+                                                let auth_res = rt
+                                                    .spawn(async move {
+                                                        sync_engine::oauth::run_microsoft_account_login().await
+                                                    })
+                                                    .await;
+
+                                                if let Some(h) = hwnd {
+                                                    platform_windows::show_window_by_hwnd(h);
                                                 }
-                                                cx.notify();
-                                            }))
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_muted)
-                                    .child(if zh { "邮箱账号" } else { "Email" }),
-                            )
-                            .child(
-                                div()
-                                    .h(px(34.0))
-                                    .pl(px(10.0))
-                                    .pr(px(6.0))
-                                    .rounded(px(8.0))
-                                    .bg(p.bg_field)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(div().flex_1().min_w_0().child(Input::new(&self.email_input).appearance(false)))
-                                    .when_some(suffix_opt, |el, suffix| {
-                                        let typed = self.email_input.read(cx).value();
-                                        let hide_suffix = typed.contains('@');
-                                        el.when(!hide_suffix, |el2| {
-                                            el2.child(
-                                                div()
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(5.0))
-                                                    .bg(p.bg_subtle)
-                                                    .text_size(px(12.0))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(p.text_secondary)
-                                                    .flex_shrink_0()
-                                                    .child(suffix),
-                                            )
-                                        })
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .h(px(16.0))
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(p.text_muted)
-                                                    .child(if zh { "IMAP 服务器" } else { "IMAP Server" }),
-                                            )
-                                            .child(field_tag("TLS")),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(34.0))
-                                            .px(px(10.0))
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_field)
-                                            .flex()
-                                            .items_center()
-                                            .child(div().flex_1().child(Input::new(&self.host_input).appearance(false))),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(88.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .h(px(16.0))
-                                            .flex()
-                                            .items_center()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .child(if zh { "端口" } else { "Port" }),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(34.0))
-                                            .px(px(10.0))
-                                            .rounded(px(8.0))
-                                            .bg(p.bg_field)
-                                            .flex()
-                                            .items_center()
-                                            .child(div().flex_1().child(Input::new(&self.port_input).appearance(false))),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .h(px(16.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
+
+                                                let tok = match auth_res {
+                                                    Ok(Ok(tok)) => tok,
+                                                    Ok(Err(e)) => {
+                                                        let _ = this.update_in(cx, |this, _, cx| {
+                                                            this.oauth_authorizing = false;
+                                                            this.dialog_status = Some((
+                                                                false,
+                                                                format!("Microsoft 登录失败: {e}"),
+                                                            ));
+                                                            cx.notify();
+                                                        });
+                                                        return;
+                                                    }
+                                                    Err(e) => {
+                                                        let _ = this.update_in(cx, |this, _, cx| {
+                                                            this.oauth_authorizing = false;
+                                                            this.dialog_status = Some((
+                                                                false,
+                                                                format!("登录任务异常: {e}"),
+                                                            ));
+                                                            cx.notify();
+                                                        });
+                                                        return;
+                                                    }
+                                                };
+
+                                                let Some(email) = tok.account_email.clone().filter(|e| !e.is_empty()) else {
+                                                    let _ = this.update_in(cx, |this, _, cx| {
+                                                        this.oauth_authorizing = false;
+                                                        this.dialog_status = Some((
+                                                            false,
+                                                            "未能从微软登录令牌中读取邮箱地址，请确认已同意邮箱权限后重试".into(),
+                                                        ));
+                                                        cx.notify();
+                                                    });
+                                                    return;
+                                                };
+
+                                                let _ = this.update_in(cx, |this, _, cx| {
+                                                    this.dialog_status = Some((
+                                                        true,
+                                                        format!("已获取 {email}，正在验证 Outlook 加密连接…"),
+                                                    ));
+                                                    cx.notify();
+                                                });
+
+                                                let server = providers::default_server_config(ProviderKind::Outlook);
+                                                let email_for_test = email.clone();
+                                                let token_for_test = tok.access_token.clone();
+                                                let server_for_test = server.clone();
+                                                let test_res = rt
+                                                    .spawn(async move {
+                                                        sync_engine::test_imap_connection(
+                                                            &server_for_test,
+                                                            &email_for_test,
+                                                            AuthKind::OAuth2XOAuth2,
+                                                            &token_for_test,
+                                                        )
+                                                        .await
+                                                    })
+                                                    .await;
+
+                                                let _ = this.update_in(cx, |this, _, cx| {
+                                                    this.oauth_authorizing = false;
+                                                    match test_res {
+                                                        Ok(Ok(_)) => {}
+                                                        Ok(Err(e)) => {
+                                                            this.dialog_status = Some((
+                                                                false,
+                                                                format!("已登录 {email}，但连接 Outlook IMAP 失败: {e}"),
+                                                            ));
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                        Err(e) => {
+                                                            this.dialog_status = Some((
+                                                                false,
+                                                                format!("验证连接任务异常: {e}"),
+                                                            ));
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                    }
+
+                                                    let existing = this.accounts.iter().find(|a| {
+                                                        a.provider == ProviderKind::Outlook
+                                                            && a.email.eq_ignore_ascii_case(&email)
+                                                    });
+                                                    let (acc_id, cred_ref) = if let Some(ex) = existing {
+                                                        this.sync_manager.stop_account_actor(&ex.id);
+                                                        (ex.id.clone(), ex.credential_ref.clone())
+                                                    } else {
+                                                        let id = format!("acc-{}", uuid::Uuid::new_v4());
+                                                        let cref = format!("cred-{id}");
+                                                        (id, cref)
+                                                    };
+
+                                                    let stored = StoredSecret {
+                                                        username: email.clone(),
+                                                        secret: tok.access_token,
+                                                        refresh_token: tok.refresh_token,
+                                                        expires_at_ts: tok.expires_at_ts,
+                                                        oauth_client_id: Some(
+                                                            providers::DEFAULT_OUTLOOK_CLIENT_ID.to_string(),
+                                                        ),
+                                                        oauth_client_secret: None,
+                                                    };
+                                                    if let Err(e) = this.creds.save(&cred_ref, &stored) {
+                                                        this.dialog_status = Some((
+                                                            false,
+                                                            format!("凭据加密保存失败: {e}"),
+                                                        ));
+                                                        cx.notify();
+                                                        return;
+                                                    }
+
+                                                    let display_name = tok
+                                                        .account_name
+                                                        .filter(|n| !n.is_empty())
+                                                        .unwrap_or_else(|| {
+                                                            ProviderKind::Outlook
+                                                                .display_name(this.settings.locale == Locale::ZhCn)
+                                                                .into()
+                                                        });
+                                                    let account = Account {
+                                                        id: acc_id,
+                                                        provider: ProviderKind::Outlook,
+                                                        email: email.clone(),
+                                                        display_name,
+                                                        auth_kind: AuthKind::OAuth2XOAuth2,
+                                                        server,
+                                                        sync_state: SyncState::Idle,
+                                                        enabled: true,
+                                                        notifications_enabled: true,
+                                                        credential_ref: cred_ref,
+                                                        unread_count: 0,
+                                                        last_sync_at: None,
+                                                    };
+                                                    if let Err(e) = this.db.upsert_account(&account) {
+                                                        this.dialog_status = Some((
+                                                            false,
+                                                            format!("保存账号失败: {e}"),
+                                                        ));
+                                                        cx.notify();
+                                                        return;
+                                                    }
+
+                                                    this.sync_in_flight = true;
+                                                    this.sync_anim_epoch += 1;
+                                                    this.sync_manager.spawn_account_actor(
+                                                        &this.rt,
+                                                        account,
+                                                        this.db.clone(),
+                                                        this.creds.clone(),
+                                                    );
+                                                    this.show_add_dialog = false;
+                                                    this.dialog_status = None;
+                                                    this.reload_all();
+                                                    this.show_toast(
+                                                        true,
+                                                        format!("已连接 {email}，正在自动拉取邮件…"),
+                                                        cx,
+                                                    );
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!is_outlook_direct, |el| {
+                        el.child(
+                            div()
+                                .p(px(12.0))
+                                .rounded(px(9.0))
+                                .bg(p.bg_subtle)
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(p.text_secondary)
+                                        .child(if zh { tpl.help_zh } else { tpl.help_en }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .children(tpl.action_links.iter().enumerate().map(|(li, link)| {
+                                            let url = link.url;
+                                            let label = if zh { link.label_zh } else { link.label_en };
+                                            div()
+                                                .id(SharedString::from(format!("prov-link-{li}")))
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(p.bg_field)
+                                                .hover(|st| st.bg(p.bg_hover))
+                                                .active(|st| st.bg(p.bg_selected))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .cursor_pointer()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.accent_blue)
+                                                        .truncate()
+                                                        .child(label),
+                                                )
+                                                .child(lucide_icon(IconName::ArrowUpRight, 13.5, p.accent_blue))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    match platform_windows::open_external_url(url) {
+                                                        Ok(_) => this.show_toast(true, format!("已在默认浏览器打开: {url}"), cx),
+                                                        Err(e) => this.show_toast(false, format!("无法打开浏览器: {e}"), cx),
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_muted)
+                                        .child(if zh { "邮箱账号" } else { "Email" }),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(34.0))
+                                        .pl(px(10.0))
+                                        .pr(px(6.0))
+                                        .rounded(px(8.0))
+                                        .bg(p.bg_field)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(div().flex_1().min_w_0().child(Input::new(&self.email_input).appearance(false)))
+                                        .when_some(suffix_opt, |el, suffix| {
+                                            let typed = self.email_input.read(cx).value();
+                                            let hide_suffix = typed.contains('@');
+                                            el.when(!hide_suffix, |el2| {
+                                                el2.child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(p.bg_subtle)
+                                                        .text_size(px(12.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(p.text_secondary)
+                                                        .flex_shrink_0()
+                                                        .child(suffix),
+                                                )
+                                            })
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .h(px(16.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_muted)
+                                                        .child(if zh { "IMAP 服务器" } else { "IMAP Server" }),
+                                                )
+                                                .child(field_tag("TLS")),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(34.0))
+                                                .px(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(p.bg_field)
+                                                .flex()
+                                                .items_center()
+                                                .child(div().flex_1().child(Input::new(&self.host_input).appearance(false))),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(88.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .h(px(16.0))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.5))
+                                                .text_color(p.text_muted)
+                                                .child(if zh { "端口" } else { "Port" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(34.0))
+                                                .px(px(10.0))
+                                                .rounded(px(8.0))
+                                                .bg(p.bg_field)
+                                                .flex()
+                                                .items_center()
+                                                .child(div().flex_1().child(Input::new(&self.port_input).appearance(false))),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .h(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
                                         .child(
                                             div()
                                                 .text_size(px(11.5))
@@ -5227,8 +5558,9 @@ impl IMailApp {
                                         .items_center()
                                         .child(div().flex_1().child(Input::new(&self.secret_input).appearance(false))),
                                 ),
-                    )
-                    .when(tpl.supported_auth_kinds.len() > 1, |el| {
+                        )
+                    })
+                    .when(!is_outlook_direct && tpl.supported_auth_kinds.len() > 1, |el| {
                         el.child(
                             div()
                                 .flex()
@@ -5276,7 +5608,7 @@ impl IMailApp {
                                 ),
                         )
                     })
-                    .when(is_oauth, |el| {
+                    .when(!is_outlook_direct && is_oauth, |el| {
                         el.child(
                             div()
                                 .flex()
@@ -5443,163 +5775,165 @@ impl IMailApp {
                                         cx.notify();
                                     })),
                             )
-                            .child(
-                                div()
-                                    .id("btn-test-imap")
-                                    .px(px(12.0))
-                                    .py(px(7.0))
-                                    .rounded(px(7.0))
-                                    .bg(p.bg_field)
-                                    .hover(|st| st.bg(p.bg_hover))
-                                    .active(|st| st.bg(p.bg_selected))
-                                    .text_color(p.text_primary)
-                                    .text_size(px(12.5))
-                                    .cursor_pointer()
-                                    .child(if self.testing_connection { "测试中…" } else { s.test_connection })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let raw_email = this.email_input.read(cx).value().to_string();
-                                        let email = providers::resolve_full_email(&raw_email, suffix_opt);
-                                        let host = this.host_input.read(cx).value().trim().to_string();
-                                        let port: u16 = this.port_input.read(cx).value().trim().parse().unwrap_or(993);
-                                        let auth_kind = this.new_auth_kind;
-                                        let raw_secret = this.secret_input.read(cx).value().to_string();
-                                        let secret = providers::normalize_imap_secret(this.new_provider, auth_kind, &raw_secret);
-                                        if email.is_empty() || host.is_empty() || secret.is_empty() {
-                                            this.dialog_status = Some((false, "请填写完整的邮箱账号、服务器与授权码/令牌".into()));
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let server = ServerConfig {
-                                            imap_host: host,
-                                            imap_port: port,
-                                            ..Default::default()
-                                        };
-                                        this.testing_connection = true;
-                                        this.dialog_status = Some((true, format!("正在验证 {email} 的 TLS 与 IMAP 登录…")));
-                                        cx.notify();
-
-                                        let rt = this.rt.clone();
-                                        cx.spawn(async move |this, cx| {
-                                            let res = rt
-                                                .spawn(async move {
-                                                    sync_engine::test_imap_connection(&server, &email, auth_kind, &secret).await
-                                                })
-                                                .await;
-                                            let _ = this.update(cx, |this, cx| {
-                                                this.testing_connection = false;
-                                                match res {
-                                                    Ok(Ok(ok_msg)) => this.dialog_status = Some((true, ok_msg)),
-                                                    Ok(Err(e)) => this.dialog_status = Some((false, format!("连接失败: {e}"))),
-                                                    Err(e) => this.dialog_status = Some((false, format!("任务异常: {e}"))),
-                                                }
+                            .when(!is_outlook_direct, |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-test-imap")
+                                        .px(px(12.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .bg(p.bg_field)
+                                        .hover(|st| st.bg(p.bg_hover))
+                                        .active(|st| st.bg(p.bg_selected))
+                                        .text_color(p.text_primary)
+                                        .text_size(px(12.5))
+                                        .cursor_pointer()
+                                        .child(if self.testing_connection { "测试中…" } else { s.test_connection })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let raw_email = this.email_input.read(cx).value().to_string();
+                                            let email = providers::resolve_full_email(&raw_email, suffix_opt);
+                                            let host = this.host_input.read(cx).value().trim().to_string();
+                                            let port: u16 = this.port_input.read(cx).value().trim().parse().unwrap_or(993);
+                                            let auth_kind = this.new_auth_kind;
+                                            let raw_secret = this.secret_input.read(cx).value().to_string();
+                                            let secret = providers::normalize_imap_secret(this.new_provider, auth_kind, &raw_secret);
+                                            if email.is_empty() || host.is_empty() || secret.is_empty() {
+                                                this.dialog_status = Some((false, "请填写完整的邮箱账号、服务器与授权码/令牌".into()));
                                                 cx.notify();
-                                            });
-                                        })
-                                        .detach();
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .id("btn-save-acc")
-                                    .px(px(15.0))
-                                    .py(px(7.0))
-                                    .rounded(px(7.0))
-                                    .bg(p.accent_green)
-                                    .hover(|st| st.bg(p.accent_green_hover))
-                                    .active(|st| st.bg(p.accent_green_hover))
-                                    .text_color(rgb(0xFFFFFF))
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .cursor_pointer()
-                                    .child(s.save_account)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let raw_email = this.email_input.read(cx).value().to_string();
-                                        let email = providers::resolve_full_email(&raw_email, suffix_opt);
-                                        let host = this.host_input.read(cx).value().trim().to_string();
-                                        let port: u16 = this.port_input.read(cx).value().trim().parse().unwrap_or(993);
-                                        let auth_kind = this.new_auth_kind;
-                                        let raw_secret = this.secret_input.read(cx).value().to_string();
-                                        let secret = providers::normalize_imap_secret(this.new_provider, auth_kind, &raw_secret);
-                                        if email.is_empty() || host.is_empty() || secret.is_empty() {
-                                            this.dialog_status = Some((false, "请填写邮箱账号、服务器与授权码/令牌".into()));
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let acc_id = format!("acc-{}", uuid::Uuid::new_v4());
-                                        let cred_ref = format!("cred-{acc_id}");
-                                        let oauth_cid = this.oauth_client_input.read(cx).value().trim().to_string();
-                                        let oauth_csec = this.oauth_secret_input.read(cx).value().trim().to_string();
-                                        let stored = StoredSecret {
-                                            username: email.clone(),
-                                            secret,
-                                            refresh_token: if auth_kind == AuthKind::OAuth2XOAuth2 {
-                                                this.oauth_pending_refresh.clone()
-                                            } else {
-                                                None
-                                            },
-                                            expires_at_ts: if auth_kind == AuthKind::OAuth2XOAuth2 {
-                                                this.oauth_pending_expires
-                                            } else {
-                                                None
-                                            },
-                                            oauth_client_id: if auth_kind == AuthKind::OAuth2XOAuth2 && !oauth_cid.is_empty() {
-                                                Some(oauth_cid)
-                                            } else {
-                                                None
-                                            },
-                                            oauth_client_secret: if auth_kind == AuthKind::OAuth2XOAuth2 && !oauth_csec.is_empty() {
-                                                Some(oauth_csec)
-                                            } else {
-                                                None
-                                            },
-                                        };
-                                        if let Err(e) = this.creds.save(&cred_ref, &stored) {
-                                            this.dialog_status = Some((false, format!("凭据保存失败: {e}")));
-                                            cx.notify();
-                                            return;
-                                        }
-                                        let detected = if this.new_provider == ProviderKind::CustomImap {
-                                            providers::detect_provider_from_email(&email)
-                                        } else {
-                                            this.new_provider
-                                        };
-                                        let account = Account {
-                                            id: acc_id,
-                                            provider: detected,
-                                            email: email.clone(),
-                                            display_name: detected.display_name(this.settings.locale == Locale::ZhCn).into(),
-                                            auth_kind,
-                                            server: ServerConfig {
+                                                return;
+                                            }
+                                            let server = ServerConfig {
                                                 imap_host: host,
                                                 imap_port: port,
                                                 ..Default::default()
-                                            },
-                                            sync_state: SyncState::Idle,
-                                            enabled: true,
-                                            notifications_enabled: true,
-                                            credential_ref: cred_ref,
-                                            unread_count: 0,
-                                            last_sync_at: None,
-                                        };
-                                        if let Err(e) = this.db.upsert_account(&account) {
-                                            this.dialog_status = Some((false, format!("保存账号失败: {e}")));
+                                            };
+                                            this.testing_connection = true;
+                                            this.dialog_status = Some((true, format!("正在验证 {email} 的 TLS 与 IMAP 登录…")));
                                             cx.notify();
-                                            return;
-                                        }
-                                        this.sync_in_flight = true;
-                                        this.sync_anim_epoch += 1;
-                                        this.sync_manager.spawn_account_actor(
-                                            &this.rt,
-                                            account,
-                                            this.db.clone(),
-                                            this.creds.clone(),
-                                        );
-                                        this.show_add_dialog = false;
-                                        this.reload_all();
-                                        this.show_toast(true, format!("已连接 {email}，正在自动拉取邮件…"), cx);
-                                        cx.notify();
-                                    })),
-                            ),
+
+                                            let rt = this.rt.clone();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = rt
+                                                    .spawn(async move {
+                                                        sync_engine::test_imap_connection(&server, &email, auth_kind, &secret).await
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |this, cx| {
+                                                    this.testing_connection = false;
+                                                    match res {
+                                                        Ok(Ok(ok_msg)) => this.dialog_status = Some((true, ok_msg)),
+                                                        Ok(Err(e)) => this.dialog_status = Some((false, format!("连接失败: {e}"))),
+                                                        Err(e) => this.dialog_status = Some((false, format!("任务异常: {e}"))),
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-save-acc")
+                                        .px(px(15.0))
+                                        .py(px(7.0))
+                                        .rounded(px(7.0))
+                                        .bg(p.accent_green)
+                                        .hover(|st| st.bg(p.accent_green_hover))
+                                        .active(|st| st.bg(p.accent_green_hover))
+                                        .text_color(rgb(0xFFFFFF))
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .child(s.save_account)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let raw_email = this.email_input.read(cx).value().to_string();
+                                            let email = providers::resolve_full_email(&raw_email, suffix_opt);
+                                            let host = this.host_input.read(cx).value().trim().to_string();
+                                            let port: u16 = this.port_input.read(cx).value().trim().parse().unwrap_or(993);
+                                            let auth_kind = this.new_auth_kind;
+                                            let raw_secret = this.secret_input.read(cx).value().to_string();
+                                            let secret = providers::normalize_imap_secret(this.new_provider, auth_kind, &raw_secret);
+                                            if email.is_empty() || host.is_empty() || secret.is_empty() {
+                                                this.dialog_status = Some((false, "请填写邮箱账号、服务器与授权码/令牌".into()));
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let acc_id = format!("acc-{}", uuid::Uuid::new_v4());
+                                            let cred_ref = format!("cred-{acc_id}");
+                                            let oauth_cid = this.oauth_client_input.read(cx).value().trim().to_string();
+                                            let oauth_csec = this.oauth_secret_input.read(cx).value().trim().to_string();
+                                            let stored = StoredSecret {
+                                                username: email.clone(),
+                                                secret,
+                                                refresh_token: if auth_kind == AuthKind::OAuth2XOAuth2 {
+                                                    this.oauth_pending_refresh.clone()
+                                                } else {
+                                                    None
+                                                },
+                                                expires_at_ts: if auth_kind == AuthKind::OAuth2XOAuth2 {
+                                                    this.oauth_pending_expires
+                                                } else {
+                                                    None
+                                                },
+                                                oauth_client_id: if auth_kind == AuthKind::OAuth2XOAuth2 && !oauth_cid.is_empty() {
+                                                    Some(oauth_cid)
+                                                } else {
+                                                    None
+                                                },
+                                                oauth_client_secret: if auth_kind == AuthKind::OAuth2XOAuth2 && !oauth_csec.is_empty() {
+                                                    Some(oauth_csec)
+                                                } else {
+                                                    None
+                                                },
+                                            };
+                                            if let Err(e) = this.creds.save(&cred_ref, &stored) {
+                                                this.dialog_status = Some((false, format!("凭据保存失败: {e}")));
+                                                cx.notify();
+                                                return;
+                                            }
+                                            let detected = if this.new_provider == ProviderKind::CustomImap {
+                                                providers::detect_provider_from_email(&email)
+                                            } else {
+                                                this.new_provider
+                                            };
+                                            let account = Account {
+                                                id: acc_id,
+                                                provider: detected,
+                                                email: email.clone(),
+                                                display_name: detected.display_name(this.settings.locale == Locale::ZhCn).into(),
+                                                auth_kind,
+                                                server: ServerConfig {
+                                                    imap_host: host,
+                                                    imap_port: port,
+                                                    ..Default::default()
+                                                },
+                                                sync_state: SyncState::Idle,
+                                                enabled: true,
+                                                notifications_enabled: true,
+                                                credential_ref: cred_ref,
+                                                unread_count: 0,
+                                                last_sync_at: None,
+                                            };
+                                            if let Err(e) = this.db.upsert_account(&account) {
+                                                this.dialog_status = Some((false, format!("保存账号失败: {e}")));
+                                                cx.notify();
+                                                return;
+                                            }
+                                            this.sync_in_flight = true;
+                                            this.sync_anim_epoch += 1;
+                                            this.sync_manager.spawn_account_actor(
+                                                &this.rt,
+                                                account,
+                                                this.db.clone(),
+                                                this.creds.clone(),
+                                            );
+                                            this.show_add_dialog = false;
+                                            this.reload_all();
+                                            this.show_toast(true, format!("已连接 {email}，正在自动拉取邮件…"), cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     ),
             )
     }

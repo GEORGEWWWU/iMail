@@ -31,12 +31,20 @@ const MAX_POLL_SECS: u64 = 300;
 
 struct XOAuth2Authenticator {
     payload: String,
+    sent: bool,
 }
 
 impl async_imap::Authenticator for XOAuth2Authenticator {
     type Response = String;
     fn process(&mut self, _challenge: &[u8]) -> Self::Response {
-        self.payload.clone()
+        if !self.sent {
+            self.sent = true;
+            self.payload.clone()
+        } else {
+            // Per RFC 7628 / Microsoft & Google XOAUTH2 spec, acknowledge an error challenge
+            // with an empty response so the server terminates with a tagged NO instead of stalling.
+            String::new()
+        }
     }
 }
 
@@ -67,9 +75,14 @@ async fn resolve_fresh_secret(
             .map(|exp| exp <= chrono::Utc::now().timestamp() + 300)
             .unwrap_or(false);
         if needs_refresh {
+            let effective_cid = secret
+                .oauth_client_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .or_else(|| providers::default_oauth_client_id(account.provider));
             if let (Some(rt), Some(cid)) = (
                 secret.refresh_token.as_deref().filter(|s| !s.is_empty()),
-                secret.oauth_client_id.as_deref().filter(|s| !s.is_empty()),
+                effective_cid,
             ) {
                 if let Ok(refreshed) = oauth::refresh_oauth_token(
                     account.provider,
@@ -151,6 +164,7 @@ async fn connect_imap_tls_once(
         AuthKind::OAuth2XOAuth2 => {
             let auth = XOAuth2Authenticator {
                 payload: providers::build_xoauth2_string(email, &secret.secret),
+                sent: false,
             };
             tokio::time::timeout(
                 Duration::from_secs(15),

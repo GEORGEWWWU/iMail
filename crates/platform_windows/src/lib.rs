@@ -232,6 +232,8 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
 }
 
 /// Safely opens an http/https URL in the user's default system browser.
+/// Uses Win32 `ShellExecuteW` directly on Windows so query parameters containing `&`
+/// (such as OAuth 2.0 authorization URLs) are never split or mangled by `cmd.exe`.
 pub fn open_external_url(raw_url: &str) -> Result<()> {
     let parsed = url::Url::parse(raw_url)?;
     match parsed.scheme() {
@@ -240,12 +242,25 @@ pub fn open_external_url(raw_url: &str) -> Result<()> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", parsed.as_str()])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()?;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
+
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = parsed.as_str().encode_utf16().chain(std::iter::once(0)).collect();
+        let res = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(op.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res.0 as isize) <= 32 {
+            bail!("ShellExecuteW failed to launch browser (code={})", res.0 as isize);
+        }
         return Ok(());
     }
     #[cfg(not(windows))]
