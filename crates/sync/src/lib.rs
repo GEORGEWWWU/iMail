@@ -401,6 +401,15 @@ where
 
         let avatar_path = cache_sender_avatar(db, &parsed.from_addr, parsed.sender_avatar_bytes);
 
+        // Prefer IMAP server arrival time (INTERNALDATE) so emails with missing/malformed
+        // Date headers never fall back to sync time and jump to the top of the inbox.
+        let date_ts = fetch
+            .internal_date()
+            .map(|dt| dt.timestamp())
+            .filter(|&ts| ts > 0)
+            .or_else(|| (parsed.date_ts > 0).then_some(parsed.date_ts))
+            .unwrap_or(0);
+
         let detail = MessageDetail {
             summary: MessageSummary {
                 id: internal_id.clone(),
@@ -416,11 +425,7 @@ where
                 to_addr: parsed.to_addr,
                 subject: parsed.subject.clone(),
                 snippet: parsed.snippet.clone(),
-                date_ts: if parsed.date_ts > 0 {
-                    parsed.date_ts
-                } else {
-                    chrono::Utc::now().timestamp()
-                },
+                date_ts,
                 is_read,
                 is_starred,
                 is_archived: false,
@@ -454,7 +459,7 @@ where
         let uid_set = format_uid_set(batch);
         tokio::time::timeout(Duration::from_secs(45), async {
             let mut fetches = session
-                .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
+                .uid_fetch(&uid_set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
                 .await?;
             while let Some(item) = fetches.next().await {
                 // The dependency's parse errors can contain the raw server buffer.
@@ -617,13 +622,17 @@ async fn wait_for_mail<T>(
     session: &mut async_imap::Session<T>,
     supports_idle: &mut bool,
     poll_interval: Duration,
-) -> Result<()>
+    wake_rx: &mut broadcast::Receiver<WakeRequest>,
+) -> Result<Option<WakeRequest>>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
     if !*supports_idle {
-        tokio::time::sleep(poll_interval).await;
-        return Ok(());
+        let woken = tokio::select! {
+            wake = wait_for_wake(wake_rx) => Some(wake),
+            _ = tokio::time::sleep(poll_interval) => None,
+        };
+        return Ok(woken);
     }
 
     let (tag, started, activity) = tokio::time::timeout(Duration::from_secs(10), async {
@@ -652,14 +661,20 @@ where
     if !started {
         *supports_idle = false;
         if !activity {
-            tokio::time::sleep(poll_interval).await;
+            let woken = tokio::select! {
+                wake = wait_for_wake(wake_rx) => Some(wake),
+                _ = tokio::time::sleep(poll_interval) => None,
+            };
+            return Ok(woken);
         }
-        return Ok(());
+        return Ok(None);
     }
 
+    let mut woken = None;
     if !activity {
-        // Keep the polling deadline even if the server sends keepalives.
-        let wait = tokio::time::timeout(poll_interval, async {
+        // Keep the polling deadline even if the server sends keepalives,
+        // and cleanly break out to send DONE on manual sync so the TLS session is reused.
+        let wait_idle = tokio::time::timeout(poll_interval, async {
             while let Some(response) = session.read_response().await? {
                 match response.parsed() {
                     Response::Data {
@@ -674,10 +689,16 @@ where
                 }
             }
             bail!("IMAP connection closed during IDLE");
-        })
-        .await;
-        if let Ok(result) = wait {
-            result?;
+        });
+        tokio::select! {
+            wake = wait_for_wake(wake_rx) => {
+                woken = Some(wake);
+            }
+            wait = wait_idle => {
+                if let Ok(result) = wait {
+                    result?;
+                }
+            }
         }
     }
 
@@ -689,7 +710,7 @@ where
                     tag: response_tag,
                     status: Status::Ok,
                     ..
-                } if response_tag == &tag => return Ok(()),
+                } if response_tag == &tag => return Ok(woken),
                 Response::Done {
                     tag: response_tag, ..
                 } if response_tag == &tag => break,
@@ -888,50 +909,58 @@ impl SyncManager {
                 }
 
                 let poll = Duration::from_secs(poll_interval.load(Ordering::Relaxed));
-                let wait = async {
-                    if let Some((session, _, supports_idle)) = connection.as_mut() {
-                        // Repeated IDLE failures often leave normal commands working.
-                        // Poll for one cycle before trying IDLE again.
-                        if idle_failures >= 2 {
-                            tokio::time::sleep(poll).await;
-                        } else {
-                            wait_for_mail(session, supports_idle, poll).await?;
+                if let Some((session, _, supports_idle)) = connection.as_mut() {
+                    if idle_failures >= 2 {
+                        tokio::select! {
+                            biased;
+                            _ = wait_for_stop(&mut stop_rx) => break,
+                            wake = wait_for_wake(&mut wake_rx) => {
+                                if let WakeRequest::Manual(request_id) = wake {
+                                    pending_manual = Some(request_id);
+                                    failures = 0;
+                                    idle_failures = 0;
+                                }
+                            }
+                            _ = tokio::time::sleep(poll) => {}
                         }
                     } else {
-                        let secs = if state == SyncState::AuthExpired {
-                            60
-                        } else {
-                            (1u64 << failures.saturating_sub(1).min(6)).min(60)
+                        let idle_res = tokio::select! {
+                            biased;
+                            _ = wait_for_stop(&mut stop_rx) => break,
+                            res = wait_for_mail(session, supports_idle, poll, &mut wake_rx) => res,
                         };
-                        tokio::time::sleep(Duration::from_secs(secs)).await;
-                    }
-                    Ok::<_, anyhow::Error>(())
-                };
-
-                tokio::select! {
-                    biased;
-                    _ = wait_for_stop(&mut stop_rx) => break,
-                    wake = wait_for_wake(&mut wake_rx) => {
-                        // Interrupting an in-flight IDLE leaves the old connection
-                        // unusable. Start with a fresh mailbox for explicit checks.
-                        connection = None;
-                        if let WakeRequest::Manual(request_id) = wake {
-                            pending_manual = Some(request_id);
-                            failures = 0;
-                            idle_failures = 0;
+                        match idle_res {
+                            Ok(woken) => {
+                                idle_failures = 0;
+                                if let Some(WakeRequest::Manual(request_id)) = woken {
+                                    pending_manual = Some(request_id);
+                                    failures = 0;
+                                }
+                            }
+                            Err(_) => {
+                                debug!(account_id = %account.id, "IMAP IDLE interrupted; reconnecting");
+                                connection = None;
+                                idle_failures = idle_failures.saturating_add(1);
+                            }
                         }
                     }
-                    result = wait => match result {
-                        Ok(()) => {
-                            if connection.is_some() {
+                } else {
+                    let secs = if state == SyncState::AuthExpired {
+                        60
+                    } else {
+                        (1u64 << failures.saturating_sub(1).min(6)).min(60)
+                    };
+                    tokio::select! {
+                        biased;
+                        _ = wait_for_stop(&mut stop_rx) => break,
+                        wake = wait_for_wake(&mut wake_rx) => {
+                            if let WakeRequest::Manual(request_id) = wake {
+                                pending_manual = Some(request_id);
+                                failures = 0;
                                 idle_failures = 0;
                             }
                         }
-                        Err(_) => {
-                            debug!(account_id = %account.id, "IMAP IDLE interrupted; reconnecting");
-                            connection = None;
-                            idle_failures = idle_failures.saturating_add(1);
-                        }
+                        _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
                     }
                 }
             }
@@ -1015,14 +1044,19 @@ mod tests {
             ..Default::default()
         };
         let mut supports_idle = true;
+        let (_wake_tx, mut wake_rx) = broadcast::channel(4);
         tokio::time::timeout(Duration::from_secs(2), async {
             tokio::join!(
                 async {
-                    wait_for_mail(&mut session, &mut supports_idle, Duration::from_secs(30)).await.unwrap();
+                    wait_for_mail(&mut session, &mut supports_idle, Duration::from_secs(30), &mut wake_rx)
+                        .await
+                        .unwrap();
                     let (count, notices) = fetch_inbox_delta(&mut session, &mailbox, &account, &db).await.unwrap();
                     assert_eq!(count, 1);
                     assert_eq!(notices.len(), 1);
                     assert_eq!(db.get_or_create_inbox(&account.id).unwrap().last_uid, 41);
+                    let detail = db.get_message_detail(&notices[0].msg_id).unwrap().unwrap();
+                    assert_eq!(detail.summary.date_ts, 1795828500);
                     let (count, notices) = fetch_inbox_delta(&mut session, &mailbox, &account, &db).await.unwrap();
                     assert_eq!(count, 0);
                     assert!(notices.is_empty());
@@ -1038,10 +1072,10 @@ mod tests {
 
                     let tag = mock_command(&mut server, "UID SEARCH UID 41:*").await;
                     server.write_all(format!("* SEARCH 41\r\n{tag} OK searched\r\n").as_bytes()).await.unwrap();
-                    let tag = mock_command(&mut server, "UID FETCH 41 (UID FLAGS BODY.PEEK[])").await;
+                    let tag = mock_command(&mut server, "UID FETCH 41 (UID FLAGS INTERNALDATE BODY.PEEK[])").await;
                     let body = "From: sender@example.com\r\nSubject: Delivered\r\n\r\nBody\r\n";
                     server.write_all(format!(
-                        "* 2 FETCH (UID 41 FLAGS () BODY[] {{{}}}\r\n{body})\r\n{tag} OK fetched\r\n",
+                        "* 2 FETCH (UID 41 FLAGS () INTERNALDATE \"28-Nov-2026 09:15:00 +0800\" BODY[] {{{}}}\r\n{body})\r\n{tag} OK fetched\r\n",
                         body.len()
                     ).as_bytes()).await.unwrap();
 
