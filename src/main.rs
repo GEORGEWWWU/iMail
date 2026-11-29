@@ -18,14 +18,30 @@ use tracing::info;
 use ui::shell::IMailApp;
 
 const IMAIL_LOGO_PNG: &[u8] = include_bytes!("../assets/imail-icon-64.png");
+const PROVIDER_GOOGLE_SVG: &[u8] = include_bytes!("../assets/providers/google.svg");
+const PROVIDER_QQ_SVG: &[u8] = include_bytes!("../assets/providers/qq.svg");
+const PROVIDER_OUTLOOK_SVG: &[u8] = include_bytes!("../assets/providers/outlook.svg");
+const PROVIDER_NETEASE_SVG: &[u8] = include_bytes!("../assets/providers/netease.svg");
+const PROVIDER_ICLOUD_SVG: &[u8] = include_bytes!("../assets/providers/icloud.svg");
+const PROVIDER_IMAP_SVG: &[u8] = include_bytes!("../assets/providers/imap.svg");
 
-/// Single-file embedded asset source: serves custom iMail brand icon + all bundled Lucide icons.
+/// Single-file embedded asset source: serves custom iMail brand icon, provider SVGs, + bundled Lucide icons.
 struct IMailAssets;
 
 impl AssetSource for IMailAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        if path == "imail/logo.png" {
-            return Ok(Some(Cow::Borrowed(IMAIL_LOGO_PNG)));
+        let embedded = match path {
+            "imail/logo.png" => Some(IMAIL_LOGO_PNG),
+            "providers/google.svg" => Some(PROVIDER_GOOGLE_SVG),
+            "providers/qq.svg" => Some(PROVIDER_QQ_SVG),
+            "providers/outlook.svg" => Some(PROVIDER_OUTLOOK_SVG),
+            "providers/netease.svg" => Some(PROVIDER_NETEASE_SVG),
+            "providers/icloud.svg" => Some(PROVIDER_ICLOUD_SVG),
+            "providers/imap.svg" => Some(PROVIDER_IMAP_SVG),
+            _ => None,
+        };
+        if let Some(bytes) = embedded {
+            return Ok(Some(Cow::Borrowed(bytes)));
         }
         AllAssets.load(path)
     }

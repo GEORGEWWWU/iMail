@@ -1,7 +1,40 @@
 use crate::ui::theme::Palette;
 use chrono::{Datelike, Local, TimeZone};
-use domain::SyncState;
+use domain::{ProviderKind, SyncState};
 use gpui_kit::*;
+
+/// Renders a uniform 15×15 circular provider avatar (soft light-tinted circle + crisp 9.5px vector SVG)
+/// for the unified mail list when no single account filter is active.
+pub fn provider_avatar(provider: ProviderKind, is_dark: bool, p: Palette) -> impl IntoElement {
+    let (svg_path, bg, fg) = match (provider, is_dark) {
+        (ProviderKind::Gmail, false) => ("providers/google.svg", rgba(0xEA433516), rgb(0xEA4335)),
+        (ProviderKind::Gmail, true) => ("providers/google.svg", rgba(0xEA433526), rgb(0xF87171)),
+        (ProviderKind::QqMail, false) => ("providers/qq.svg", rgba(0x12B7F518), rgb(0x0B9CD8)),
+        (ProviderKind::QqMail, true) => ("providers/qq.svg", rgba(0x12B7F526), rgb(0x38BDF8)),
+        (ProviderKind::Outlook, false) => ("providers/outlook.svg", rgba(0x0078D418), rgb(0x0078D4)),
+        (ProviderKind::Outlook, true) => ("providers/outlook.svg", rgba(0x0078D428), rgb(0x60A5FA)),
+        (ProviderKind::NetEase163, false) => ("providers/netease.svg", rgba(0xD9302516), rgb(0xD93025)),
+        (ProviderKind::NetEase163, true) => ("providers/netease.svg", rgba(0xE11D4826), rgb(0xFB7185)),
+        (ProviderKind::ICloud, false) => ("providers/icloud.svg", rgba(0x2563EB16), rgb(0x2563EB)),
+        (ProviderKind::ICloud, true) => ("providers/icloud.svg", rgba(0x60A5FA24), rgb(0x60A5FA)),
+        (ProviderKind::CustomImap, _) => ("providers/imap.svg", p.bg_field, p.text_secondary),
+    };
+    div()
+        .size(px(15.0))
+        .rounded(px(999.0))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(
+            svg()
+                .path(svg_path)
+                .size(px(9.5))
+                .flex_shrink_0()
+                .text_color(fg),
+        )
+}
 
 pub fn sync_status_dot(state: &SyncState, p: Palette) -> impl IntoElement {
     let color = match state {

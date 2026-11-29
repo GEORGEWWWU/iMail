@@ -2230,11 +2230,21 @@ impl IMailApp {
                                                     .gap(px(8.0))
                                                     .child(
                                                         div()
-                                                            .text_size(px(13.0))
-                                                            .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
-                                                            .text_color(p.text_primary)
-                                                            .truncate()
-                                                            .child(msg.from_name.clone()),
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.5))
+                                                            .min_w_0()
+                                                            .when(!matches!(self.nav, NavSection::Account(_)), |el| {
+                                                                el.child(provider_avatar(msg.account_provider, is_dark, p))
+                                                            })
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(if unread { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                                                    .text_color(p.text_primary)
+                                                                    .truncate()
+                                                                    .child(msg.from_name.clone()),
+                                                            ),
                                                     )
                                                     .child(
                                                         div()
