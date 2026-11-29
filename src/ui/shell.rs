@@ -366,6 +366,13 @@ struct ManualSync {
     failures: usize,
 }
 
+#[derive(Clone, Debug)]
+enum RemoteImageState {
+    Loading,
+    Ready(PathBuf),
+    Failed,
+}
+
 pub struct IMailApp {
     db: MailDatabase,
     creds: Arc<CredentialStore>,
@@ -405,7 +412,8 @@ pub struct IMailApp {
     selected_message_id: Option<String>,
     selected_detail: Option<MessageDetail>,
     reader_plain_mode: bool,
-    allowed_remote_images: HashSet<String>,
+    reader_block_images: bool,
+    remote_image_cache: HashMap<String, RemoteImageState>,
     reader_focus: FocusHandle,
     reader_doc_epoch: usize,
     reader_context_menu: Option<ReaderContextMenu>,
@@ -707,7 +715,8 @@ impl IMailApp {
             selected_message_id: None,
             selected_detail: None,
             reader_plain_mode: false,
-            allowed_remote_images: HashSet::new(),
+            reader_block_images: false,
+            remote_image_cache: HashMap::new(),
             reader_focus: cx.focus_handle(),
             reader_doc_epoch: 1,
             reader_context_menu: None,
@@ -1011,6 +1020,60 @@ impl IMailApp {
         self.reload_messages();
         self.selected_detail = self.db.get_message_detail(msg_id).ok().flatten();
         self.reader_scroll.reset_to_top();
+        self.prefetch_reader_images(cx);
+    }
+
+    fn prefetch_reader_images(&mut self, cx: &mut Context<Self>) {
+        if self.reader_block_images {
+            return;
+        }
+        let Some(html) = self
+            .selected_detail
+            .as_ref()
+            .and_then(|d| d.body_html.as_deref())
+        else {
+            return;
+        };
+        let doc = mime_reader::html_to_safe_document(html);
+        let cache_dir = self.data_dir.join("img_cache");
+        let mut to_fetch = Vec::new();
+        for block in doc.blocks {
+            if let SafeBlock::RemoteImage { src, .. } = block {
+                if self.remote_image_cache.contains_key(&src) {
+                    continue;
+                }
+                if let Some(cached) = sync_engine::image_fetch::cached_path_if_exists(&src, &cache_dir) {
+                    self.remote_image_cache.insert(src, RemoteImageState::Ready(cached));
+                } else if to_fetch.len() < 16 {
+                    self.remote_image_cache.insert(src.clone(), RemoteImageState::Loading);
+                    to_fetch.push(src);
+                }
+            }
+        }
+        for url in to_fetch {
+            let rt = self.rt.clone();
+            let dir = cache_dir.clone();
+            let url_key = url.clone();
+            cx.spawn(async move |this, cx| {
+                let res = rt
+                    .spawn(async move { sync_engine::image_fetch::fetch_or_cached(&url, &dir).await })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(Ok(path)) => {
+                            this.remote_image_cache
+                                .insert(url_key, RemoteImageState::Ready(path));
+                        }
+                        _ => {
+                            this.remote_image_cache
+                                .insert(url_key, RemoteImageState::Failed);
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn copy_text_to_clipboard(
@@ -2591,7 +2654,7 @@ impl IMailApp {
         let is_starred = msg.is_starred;
         let is_archived = msg.is_archived;
         let has_html = detail.body_html.is_some();
-        let allow_remote = self.allowed_remote_images.contains(&msg.id);
+        let allow_remote = !self.reader_block_images;
 
         let safe_doc = detail
             .body_html
@@ -2605,7 +2668,6 @@ impl IMailApp {
         let id_read = msg_id.clone();
         let id_star = msg_id.clone();
         let id_arch = msg_id.clone();
-        let id_img = msg_id.clone();
         let reader_scrollbar = self.reader_scroll.render_thin_scrollbar(is_dark);
         let ep = self.reader_doc_epoch;
         let zh = self.settings.locale == Locale::ZhCn;
@@ -2654,37 +2716,123 @@ impl IMailApp {
             }))
             .child(
                 div()
-                    .h(px(46.0))
-                    .px(px(22.0))
+                    .h(px(40.0))
+                    .px(px(18.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
+                    // Left: compact HTML/Plain toggle + tiny shield pill (zero extra vertical space)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
+                            .when(has_html, |el| {
+                                el.child(
+                                    div()
+                                        .id("tb-mode")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(p.bg_subtle)
+                                        .hover(|st| st.bg(p.bg_hover))
+                                        .active(|st| st.bg(p.bg_selected))
+                                        .cursor_pointer()
+                                        .text_size(px(11.5))
+                                        .text_color(p.text_secondary)
+                                        .child(if self.reader_plain_mode { s.html_mode } else { s.plain_mode })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            TextSelection::clear(window, cx);
+                                            this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
+                                            this.reader_context_menu = None;
+                                            this.reader_plain_mode = !this.reader_plain_mode;
+                                            if !this.reader_plain_mode {
+                                                this.prefetch_reader_images(cx);
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                            })
+                            .when(remote_count > 0 || stripped_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .id("tb-shield")
+                                        .h(px(24.0))
+                                        .px(px(7.0))
+                                        .rounded(px(6.0))
+                                        .bg(if allow_remote { p.accent_green_soft } else { p.warning_soft })
+                                        .hover(|st| st.bg(p.bg_hover))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .cursor_pointer()
+                                        .child(lucide_icon(
+                                            IconName::ShieldCheck,
+                                            12.5,
+                                            if allow_remote { p.accent_green } else { p.warning },
+                                        ))
+                                        .when(stripped_count > 0 || !allow_remote, |b| {
+                                            b.child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(if allow_remote { p.accent_green } else { p.warning })
+                                                    .child(if !allow_remote {
+                                                        if zh { "已拦截图" } else { "Muted" }.to_string()
+                                                    } else if zh {
+                                                        format!("已净化 {stripped_count}")
+                                                    } else {
+                                                        format!("Safe · {stripped_count}")
+                                                    }),
+                                            )
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if remote_count > 0 {
+                                                this.reader_block_images = !this.reader_block_images;
+                                                if !this.reader_block_images {
+                                                    this.prefetch_reader_images(cx);
+                                                }
+                                            }
+                                            let msg = if zh {
+                                                if this.reader_block_images {
+                                                    format!("已隐藏远程图片（{remote_count} 张）· 已剥离 {stripped_count} 个不安全元素")
+                                                } else {
+                                                    format!("安全阅读中 · 已剥离 {stripped_count} 个脚本，远程图片正常显示")
+                                                }
+                                            } else if this.reader_block_images {
+                                                format!("Remote images hidden ({remote_count}) · {stripped_count} unsafe elements stripped")
+                                            } else {
+                                                format!("Safe reader active · {stripped_count} scripts stripped, images enabled")
+                                            };
+                                            this.show_toast(true, msg, cx);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
+                    )
+                    // Right: quiet icon-only actions so content stays the hero
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .id("tb-read")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
+                                    .size(px(28.0))
                                     .rounded(px(7.0))
                                     .hover(|st| st.bg(p.bg_hover))
                                     .active(|st| st.bg(p.bg_selected))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_secondary)
                                     .child(lucide_icon(
                                         if is_read { IconName::Mail } else { IconName::MailOpen },
                                         14.0,
                                         p.text_secondary,
                                     ))
-                                    .child(if is_read { s.mark_unread } else { s.mark_read })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = this.db.set_read(&id_read, !is_read);
                                         this.reload_messages();
@@ -2695,23 +2843,19 @@ impl IMailApp {
                             .child(
                                 div()
                                     .id("tb-star")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
+                                    .size(px(28.0))
                                     .rounded(px(7.0))
                                     .hover(|st| st.bg(p.bg_hover))
                                     .active(|st| st.bg(p.bg_selected))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_secondary)
                                     .child(lucide_icon(
                                         IconName::Star,
                                         14.0,
                                         if is_starred { p.star_gold } else { p.text_secondary },
                                     ))
-                                    .child(if is_starred { s.unstar } else { s.star })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = this.db.set_starred(&id_star, !is_starred);
                                         this.reload_messages();
@@ -2722,19 +2866,15 @@ impl IMailApp {
                             .child(
                                 div()
                                     .id("tb-archive")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
+                                    .size(px(28.0))
                                     .rounded(px(7.0))
                                     .hover(|st| st.bg(p.bg_hover))
                                     .active(|st| st.bg(p.bg_selected))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_secondary)
                                     .child(lucide_icon(IconName::Archive, 14.0, p.text_secondary))
-                                    .child(if is_archived { s.unarchive_action } else { s.archive_action })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = this.db.set_archived(&id_arch, !is_archived);
                                         this.reload_messages();
@@ -2746,19 +2886,15 @@ impl IMailApp {
                                 div()
                                     .id("tb-copy")
                                     .keep_text_selection("tb-copy-keep")
-                                    .px(px(9.0))
-                                    .py(px(5.0))
+                                    .size(px(28.0))
                                     .rounded(px(7.0))
                                     .hover(|st| st.bg(p.bg_hover))
                                     .active(|st| st.bg(p.bg_selected))
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .justify_center()
                                     .cursor_pointer()
-                                    .text_size(px(12.0))
-                                    .text_color(p.text_secondary)
                                     .child(lucide_icon(IconName::Copy, 13.5, p.text_secondary))
-                                    .child(s.copy_action)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let selected = TextSelection::selected_text(window, cx).trim().to_string();
                                         if !selected.is_empty() {
@@ -2776,36 +2912,7 @@ impl IMailApp {
                                         }
                                         cx.notify();
                                     })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .when(has_html, |el| {
-                                el.child(
-                                    div()
-                                        .id("tb-mode")
-                                        .px(px(9.0))
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .bg(p.bg_subtle)
-                                        .hover(|st| st.bg(p.bg_hover))
-                                        .active(|st| st.bg(p.bg_selected))
-                                        .cursor_pointer()
-                                        .text_size(px(12.0))
-                                        .text_color(p.text_secondary)
-                                        .child(if self.reader_plain_mode { s.html_mode } else { s.plain_mode })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            TextSelection::clear(window, cx);
-                                            this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
-                                            this.reader_context_menu = None;
-                                            this.reader_plain_mode = !this.reader_plain_mode;
-                                            cx.notify();
-                                        })),
-                                )
-                            })
+                            )
                             .child(
                                 div()
                                     .id("tb-close-reader")
@@ -2891,147 +2998,74 @@ impl IMailApp {
                                     }))
                             .child(
                                 div()
-                                    .cursor_text()
-                                    .text_size(px(20.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(
-                                        SelectableText::new(
-                                            SharedString::from(format!("r-{ep}-subj")),
-                                            msg.subject.clone(),
-                                        )
-                                        .document_order(0)
-                                        .selection_color(sel_color),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .p(px(14.0))
-                                    .rounded(px(10.0))
-                                    .bg(p.bg_subtle)
                                     .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .pb(px(12.0))
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap(px(3.0))
-                                            .min_w_0()
+                                            .cursor_text()
+                                            .text_size(px(20.0))
+                                            .line_height(px(28.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
                                             .child(
-                                                div()
-                                                    .cursor_text()
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(p.text_primary)
-                                                    .child(
-                                                        SelectableText::new(
-                                                            SharedString::from(format!("r-{ep}-from")),
-                                                            format!("{} <{}>", msg.from_name, msg.from_addr),
-                                                        )
-                                                        .document_order(1)
-                                                        .selection_color(sel_color),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .cursor_text()
-                                                    .text_size(px(12.0))
-                                                    .text_color(p.text_muted)
-                                                    .child(
-                                                        SelectableText::new(
-                                                            SharedString::from(format!("r-{ep}-to")),
-                                                            format!("To: {}", msg.to_addr),
-                                                        )
-                                                        .document_order(2)
-                                                        .selection_color(sel_color),
-                                                    ),
+                                                SelectableText::new(
+                                                    SharedString::from(format!("r-{ep}-subj")),
+                                                    msg.subject.clone(),
+                                                )
+                                                .document_order(0)
+                                                .selection_color(sel_color),
                                             ),
                                     )
                                     .child(
                                         div()
-                                            .cursor_text()
-                                            .text_size(px(11.5))
-                                            .text_color(p.text_muted)
-                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(12.0))
                                             .child(
-                                                SelectableText::new(
-                                                    SharedString::from(format!("r-{ep}-date")),
-                                                    format_full_time(msg.date_ts),
-                                                )
-                                                .document_order(3)
-                                                .selection_color(sel_color),
-                                            ),
-                                    ),
-                            )
-                            .when(remote_count > 0 || stripped_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .px(px(14.0))
-                                        .py(px(10.0))
-                                        .rounded(px(9.0))
-                                        .bg(if allow_remote { p.accent_green_soft } else { p.warning_soft })
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(10.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .min_w_0()
-                                                .child(lucide_icon(
-                                                    IconName::ShieldCheck,
-                                                    15.0,
-                                                    if allow_remote { p.accent_green } else { p.warning },
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .text_size(px(12.0))
-                                                        .text_color(p.text_primary)
-                                                        .child(if allow_remote {
-                                                            s.remote_images_allowed.to_string()
-                                                        } else if stripped_count > 0 && remote_count > 0 {
-                                                            format!(
-                                                                "{} ({}) · {}: {}",
-                                                                s.remote_images_blocked,
-                                                                remote_count,
-                                                                s.stripped_scripts_prefix,
-                                                                stripped_count
-                                                            )
-                                                        } else if remote_count > 0 {
-                                                            format!("{} ({})", s.remote_images_blocked, remote_count)
-                                                        } else {
-                                                            format!("{}: {}", s.stripped_scripts_prefix, stripped_count)
-                                                        }),
-                                                ),
-                                        )
-                                        .when(remote_count > 0 && !allow_remote, |b| {
-                                            b.child(
                                                 div()
-                                                    .id("allow-remote-img")
-                                                    .px(px(10.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(p.bg_surface)
-                                                    .cursor_pointer()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(p.text_primary)
-                                                    .child(s.allow_remote_images)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.allowed_remote_images.insert(id_img.clone());
-                                                        cx.notify();
-                                                    })),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .min_w_0()
+                                                    .child(provider_avatar(msg.account_provider, is_dark, p))
+                                                    .child(
+                                                        div()
+                                                            .cursor_text()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(p.text_secondary)
+                                                            .truncate()
+                                                            .child(
+                                                                SelectableText::new(
+                                                                    SharedString::from(format!("r-{ep}-from")),
+                                                                    format!("{} <{}>", msg.from_name, msg.from_addr),
+                                                                )
+                                                                .document_order(1)
+                                                                .selection_color(sel_color),
+                                                            ),
+                                                    ),
                                             )
-                                        }),
-                                )
-                            })
+                                            .child(
+                                                div()
+                                                    .cursor_text()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_muted)
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        SelectableText::new(
+                                                            SharedString::from(format!("r-{ep}-date")),
+                                                            format_full_time(msg.date_ts),
+                                                        )
+                                                        .document_order(3)
+                                                        .selection_color(sel_color),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(div().h(px(1.0)).w_full().bg(p.bg_field)),
+                            )
                             .child(if let Some(doc) = safe_doc {
                                 div()
                                     .flex()
@@ -3138,19 +3172,26 @@ impl IMailApp {
                                                 .into_any_element(),
                                             SafeBlock::Link { text, href, domain } => {
                                                 let href_open = href.clone();
-                                                let href_copy = href.clone();
                                                 let href_ctx = href.clone();
                                                 let domain_toast = domain.clone();
                                                 div()
                                                     .id(SharedString::from(format!("safe-link-{bi}")))
-                                                    .px(px(12.0))
-                                                    .py(px(8.0))
-                                                    .rounded(px(8.0))
-                                                    .bg(p.bg_subtle)
+                                                    .py(px(2.0))
+                                                    .px(px(4.0))
+                                                    .ml(px(-4.0))
+                                                    .rounded(px(5.0))
+                                                    .hover(|st| st.bg(p.bg_subtle))
                                                     .flex()
                                                     .items_center()
-                                                    .justify_between()
-                                                    .gap(px(10.0))
+                                                    .gap(px(5.0))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        match platform_windows::open_external_url(&href_open) {
+                                                            Ok(_) => this.show_toast(true, format!("已在浏览器打开: {domain_toast}"), cx),
+                                                            Err(e) => this.show_toast(false, format!("链接打开失败: {e}"), cx),
+                                                        }
+                                                        cx.notify();
+                                                    }))
                                                     .on_mouse_down(
                                                         MouseButton::Right,
                                                         cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
@@ -3169,116 +3210,72 @@ impl IMailApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .flex_1()
                                                             .min_w_0()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap(px(2.0))
-                                                            .child(
-                                                                div()
-                                                                    .cursor_text()
-                                                                    .text_size(px(13.0))
-                                                                    .font_weight(FontWeight::MEDIUM)
-                                                                    .text_color(p.accent_blue)
-                                                                    .child(
-                                                                        SelectableText::new(
-                                                                            SharedString::from(format!("r-{ep}-blk-{bi}")),
-                                                                            text,
-                                                                        )
-                                                                        .document_order(order)
-                                                                        .selection_color(sel_color),
-                                                                    ),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_size(px(11.0))
-                                                                    .text_color(p.text_muted)
-                                                                    .truncate()
-                                                                    .child(format!("{} · {}", domain, s.open_link_hint)),
-                                                            ),
+                                                            .text_size(px(13.5))
+                                                            .line_height(px(21.0))
+                                                            .text_color(p.accent_blue)
+                                                            .truncate()
+                                                            .child(text),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .gap(px(4.0))
-                                                            .flex_shrink_0()
-                                                            .child(
-                                                                div()
-                                                                    .id(SharedString::from(format!("copy-link-{bi}")))
-                                                                    .size(px(26.0))
-                                                                    .rounded(px(6.0))
-                                                                    .hover(|st| st.bg(p.bg_hover))
-                                                                    .active(|st| st.bg(p.bg_selected))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .cursor_pointer()
-                                                                    .child(lucide_icon(IconName::Copy, 13.0, p.text_secondary))
-                                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        this.copy_text_to_clipboard(
-                                                                            href_copy.clone(),
-                                                                            if zh { "已复制链接地址" } else { "Link URL copied" },
-                                                                            cx,
-                                                                        );
-                                                                        cx.notify();
-                                                                    })),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .id(SharedString::from(format!("open-link-{bi}")))
-                                                                    .size(px(26.0))
-                                                                    .rounded(px(6.0))
-                                                                    .hover(|st| st.bg(p.bg_hover))
-                                                                    .active(|st| st.bg(p.bg_selected))
-                                                                    .flex()
-                                                                    .items_center()
-                                                                    .justify_center()
-                                                                    .cursor_pointer()
-                                                                    .child(lucide_icon(IconName::ArrowUpRight, 14.0, p.accent_blue))
-                                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                                        cx.stop_propagation();
-                                                                        match platform_windows::open_external_url(&href_open) {
-                                                                            Ok(_) => this.show_toast(true, format!("已在浏览器打开: {domain_toast}"), cx),
-                                                                            Err(e) => this.show_toast(false, format!("链接打开失败: {e}"), cx),
-                                                                        }
-                                                                        cx.notify();
-                                                                    })),
-                                                            ),
-                                                    )
+                                                    .child(lucide_icon(IconName::ArrowUpRight, 12.5, p.accent_blue))
                                                     .into_any_element()
                                             }
-                                            SafeBlock::RemoteImage { src, alt, domain } => div()
-                                                .px(px(12.0))
-                                                .py(px(9.0))
-                                                .rounded(px(8.0))
-                                                .bg(p.bg_subtle)
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(lucide_icon(IconName::EyeOff, 14.0, p.text_muted))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .cursor_text()
-                                                        .text_size(px(12.0))
-                                                        .text_color(p.text_secondary)
+                                            SafeBlock::RemoteImage { src, alt, domain } => {
+                                                if !allow_remote {
+                                                    return div()
+                                                        .px(px(10.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(p.bg_subtle)
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_muted)
+                                                        .child(if zh {
+                                                            format!("已隐藏图片（{domain}）· 点击左上角护盾图标显示")
+                                                        } else {
+                                                            format!("Image hidden ({domain}) · Click shield icon to show")
+                                                        })
+                                                        .into_any_element();
+                                                }
+                                                match self.remote_image_cache.get(&src) {
+                                                    Some(RemoteImageState::Ready(path)) => div()
+                                                        .py(px(4.0))
                                                         .child(
-                                                            SelectableText::new(
-                                                                SharedString::from(format!("r-{ep}-blk-{bi}")),
-                                                                if allow_remote {
-                                                                    format!("远程图片 ({domain}): {alt} — {src}")
-                                                                } else {
-                                                                    format!("已拦截远程图片: {alt} ({domain})")
-                                                                },
-                                                            )
-                                                            .document_order(order)
-                                                            .selection_color(sel_color),
-                                                        ),
-                                                )
-                                                .into_any_element(),
+                                                            img(path.clone())
+                                                                .max_w_full()
+                                                                .max_h(px(460.0))
+                                                                .rounded(px(8.0))
+                                                                .object_fit(ObjectFit::ScaleDown),
+                                                        )
+                                                        .into_any_element(),
+                                                    Some(RemoteImageState::Loading) | None => div()
+                                                        .px(px(10.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(p.bg_subtle)
+                                                        .text_size(px(11.5))
+                                                        .text_color(p.text_muted)
+                                                        .child(if zh { "加载图片中…" } else { "Loading image…" })
+                                                        .into_any_element(),
+                                                    Some(RemoteImageState::Failed) => {
+                                                        // Quietly collapse 1x1 tracking pixels / empty-alt broken images
+                                                        if alt.trim().is_empty() || alt == "Remote Image" {
+                                                            return div().into_any_element();
+                                                        }
+                                                        let src_open = src.clone();
+                                                        div()
+                                                            .id(SharedString::from(format!("img-fallback-{bi}")))
+                                                            .py(px(2.0))
+                                                            .text_size(px(12.0))
+                                                            .text_color(p.text_muted)
+                                                            .cursor_pointer()
+                                                            .child(format!("[{alt}] ↗"))
+                                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                                let _ = platform_windows::open_external_url(&src_open);
+                                                            }))
+                                                            .into_any_element()
+                                                    }
+                                                }
+                                            }
                                         }
                                     }))
                                     .into_any_element()

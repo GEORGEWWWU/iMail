@@ -1,3 +1,4 @@
+pub mod image_fetch;
 pub mod oauth;
 pub mod proxy;
 
