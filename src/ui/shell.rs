@@ -4389,6 +4389,19 @@ impl IMailApp {
             ProviderKind::CustomImap,
         ];
 
+        let field_tag = |label: &'static str| {
+            div()
+                .px(px(5.5))
+                .py(px(1.5))
+                .rounded(px(4.0))
+                .bg(p.bg_field)
+                .text_size(px(10.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.text_secondary)
+                .line_height(px(13.0))
+                .child(label)
+        };
+
         div()
             .id("modal-backdrop")
             .occlude()
@@ -4544,11 +4557,7 @@ impl IMailApp {
                                 div()
                                     .text_size(px(11.5))
                                     .text_color(p.text_muted)
-                                    .child(if suffix_opt.is_some() {
-                                        "邮箱账号（后缀已自动预置，仅需填写前缀）"
-                                    } else {
-                                        "完整邮箱地址"
-                                    }),
+                                    .child(if zh { "邮箱账号" } else { "Email" }),
                             )
                             .child(
                                 div()
@@ -4591,7 +4600,20 @@ impl IMailApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
-                                    .child(div().text_size(px(11.5)).text_color(p.text_muted).child("IMAP 服务器（强制 TLS）"))
+                                    .child(
+                                        div()
+                                            .h(px(16.0))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.text_muted)
+                                                    .child(if zh { "IMAP 服务器" } else { "IMAP Server" }),
+                                            )
+                                            .child(field_tag("TLS")),
+                                    )
                                     .child(
                                         div()
                                             .h(px(34.0))
@@ -4609,7 +4631,15 @@ impl IMailApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
-                                    .child(div().text_size(px(11.5)).text_color(p.text_muted).child("端口"))
+                                    .child(
+                                        div()
+                                            .h(px(16.0))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child(if zh { "端口" } else { "Port" }),
+                                    )
                                     .child(
                                         div()
                                             .h(px(34.0))
@@ -4629,13 +4659,27 @@ impl IMailApp {
                             .gap(px(5.0))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.text_muted)
-                                    .child(if is_oauth {
-                                        "OAuth Token / 应用专用密码（加密存入本机凭据管理器）"
-                                    } else {
-                                        "授权码 / 应用专用密码（加密存入本机凭据管理器）"
-                                    }),
+                                    .h(px(16.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(p.text_muted)
+                                            .child(if is_oauth {
+                                                if zh {
+                                                    "OAuth Token / 应用专用密码"
+                                                } else {
+                                                    "OAuth Token / App Password"
+                                                }
+                                            } else if zh {
+                                                "授权码 / 应用专用密码"
+                                            } else {
+                                                "Auth Code / App Password"
+                                            }),
+                                    )
+                                    .child(field_tag(if zh { "本机加密" } else { "Encrypted" })),
                             )
                             .child(
                                 div()
