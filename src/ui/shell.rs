@@ -360,6 +360,12 @@ impl Render for TrayMenuPopup {
     }
 }
 
+struct ManualSync {
+    request_id: usize,
+    pending: HashSet<String>,
+    failures: usize,
+}
+
 pub struct IMailApp {
     db: MailDatabase,
     creds: Arc<CredentialStore>,
@@ -390,7 +396,7 @@ pub struct IMailApp {
     // Icon interaction animation epochs
     sync_anim_epoch: usize,
     sync_in_flight: bool,
-    manual_sync_pending: usize,
+    manual_sync: Option<ManualSync>,
     theme_anim_epoch: usize,
     sidebar_anim_epoch: usize,
     locale_anim_epoch: usize,
@@ -516,7 +522,7 @@ impl IMailApp {
 
                 // 2. SyncEngine live events (auto-refresh UI + dispatch native Windows Toast notifications)
                 let mut need_reload = false;
-                let mut completed_count = 0usize;
+                let mut manual_results = Vec::new();
                 let mut incoming_notices: Vec<NewMailNotice> = Vec::new();
                 loop {
                     match sync_rx.try_recv() {
@@ -527,9 +533,9 @@ impl IMailApp {
                             need_reload = true;
                             incoming_notices.append(&mut notices);
                         }
-                        Ok(SyncEvent::SyncCompleted { .. }) => {
+                        Ok(SyncEvent::ManualSyncCompleted { account_id, request_id, success }) => {
                             need_reload = true;
-                            completed_count += 1;
+                            manual_results.push((account_id, request_id, success));
                         }
                         Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {
                             need_reload = true;
@@ -537,24 +543,30 @@ impl IMailApp {
                         Err(_) => break,
                     }
                 }
-                if need_reload || completed_count > 0 || !incoming_notices.is_empty() {
+                if need_reload {
                     let _ = this.update(cx, |this, cx| {
-                        let had_manual_pending = this.manual_sync_pending > 0;
-                        if completed_count > 0 {
-                            this.manual_sync_pending =
-                                this.manual_sync_pending.saturating_sub(completed_count);
-                            if this.manual_sync_pending == 0 {
-                                this.sync_in_flight = false;
-                                if had_manual_pending {
-                                    let done_msg = if this.settings.locale == Locale::ZhCn {
-                                        "同步完成"
-                                    } else {
-                                        "Sync completed"
-                                    };
-                                    this.show_toast(true, done_msg, cx);
+                        if let Some(sync) = &mut this.manual_sync {
+                            for (account_id, request_id, success) in manual_results {
+                                if request_id == sync.request_id
+                                    && sync.pending.remove(&account_id)
+                                    && !success
+                                {
+                                    sync.failures += 1;
                                 }
                             }
-                        } else if !had_manual_pending {
+                            if sync.pending.is_empty() {
+                                let success = sync.failures == 0;
+                                let message = match (success, this.settings.locale == Locale::ZhCn) {
+                                    (true, true) => "同步完成",
+                                    (true, false) => "Sync completed",
+                                    (false, true) => "邮箱同步失败，后台会继续重试",
+                                    (false, false) => "Mail sync failed. Retrying automatically.",
+                                };
+                                this.manual_sync = None;
+                                this.sync_in_flight = false;
+                                this.show_toast(success, message, cx);
+                            }
+                        } else {
                             this.sync_in_flight = false;
                         }
                         this.reload_all();
@@ -666,7 +678,7 @@ impl IMailApp {
             reader_scroll: SmoothScroll::new(),
             sync_anim_epoch: 0,
             sync_in_flight: false,
-            manual_sync_pending: 0,
+            manual_sync: None,
             theme_anim_epoch: 0,
             sidebar_anim_epoch: 0,
             locale_anim_epoch: 0,
@@ -800,45 +812,59 @@ impl IMailApp {
     }
 
     fn trigger_sync_all(&mut self, cx: &mut Context<Self>) {
-        self.sync_anim_epoch += 1;
-        let epoch = self.sync_anim_epoch;
-        let enabled_accs: Vec<Account> = self.accounts.iter().filter(|a| a.enabled).cloned().collect();
-        if enabled_accs.is_empty() {
-            self.show_toast(false, "请先连接一个邮箱账号后再同步", cx);
-        } else {
-            self.sync_in_flight = true;
-            self.manual_sync_pending = enabled_accs.len();
-            for acc in enabled_accs {
-                self.sync_manager.ensure_account_actor(
-                    &self.rt,
-                    acc,
-                    self.db.clone(),
-                    self.creds.clone(),
-                );
-            }
-            self.sync_manager.trigger_sync_now(None);
-            self.show_toast(
-                true,
-                if self.settings.locale == Locale::ZhCn {
-                    "正在立即拉取最新邮件…"
-                } else {
-                    "Checking for new mail..."
-                },
-                cx,
-            );
-            // Failsafe so refresh spinner never gets stuck indefinitely if offline
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(Duration::from_secs(25)).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.sync_anim_epoch == epoch && this.sync_in_flight {
-                        this.sync_in_flight = false;
-                        this.manual_sync_pending = 0;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+        if self.manual_sync.is_some() {
+            return;
         }
+        let enabled_accounts: Vec<Account> =
+            self.accounts.iter().filter(|a| a.enabled).cloned().collect();
+        if enabled_accounts.is_empty() {
+            self.show_toast(false, "请先连接一个邮箱账号后再同步", cx);
+            return;
+        }
+
+        self.sync_anim_epoch += 1;
+        let request_id = self.sync_anim_epoch;
+        self.sync_in_flight = true;
+        self.manual_sync = Some(ManualSync {
+            request_id,
+            pending: enabled_accounts.iter().map(|account| account.id.clone()).collect(),
+            failures: 0,
+        });
+        for account in enabled_accounts {
+            self.sync_manager.ensure_account_actor(
+                &self.rt,
+                account,
+                self.db.clone(),
+                self.creds.clone(),
+            );
+        }
+        self.sync_manager.request_manual_sync(request_id);
+        self.show_toast(
+            true,
+            if self.settings.locale == Locale::ZhCn {
+                "正在立即拉取最新邮件…"
+            } else {
+                "Checking for new mail..."
+            },
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(90)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.manual_sync.as_ref().is_some_and(|sync| sync.request_id == request_id) {
+                    this.manual_sync = None;
+                    this.sync_in_flight = false;
+                    let message = if this.settings.locale == Locale::ZhCn {
+                        "邮箱响应超时，后台会继续同步"
+                    } else {
+                        "The mail server did not respond in time. Sync will continue in the background."
+                    };
+                    this.show_toast(false, message, cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -4309,7 +4335,7 @@ impl IMailApp {
                                                 this.confirm_modal = None;
                                                 this.confirm_checked = false;
                                                 this.reload_all();
-                                                this.sync_manager.trigger_sync_now(None);
+                                                this.sync_manager.trigger_sync_now();
                                                 this.show_toast(true, "已清理本地邮件缓存，正在自动重新拉取最新邮件", cx);
                                             }
                                             ConfirmModalKind::ResetToDefaults => {

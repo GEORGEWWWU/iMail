@@ -1,13 +1,15 @@
 use anyhow::{Context, Result, bail};
 use domain::*;
 use futures_util::StreamExt;
+use imap_proto::{MailboxDatum, Response, Status};
 use rustls::pki_types::ServerName;
 use security::{CredentialStore, StoredSecret};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::MailDatabase;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{broadcast, watch};
 use tokio_rustls::TlsConnector;
@@ -15,10 +17,13 @@ use tracing::{debug, info, warn};
 
 type ImapTlsSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>;
 
+#[derive(Debug, thiserror::Error)]
+#[error("IMAP server rejected the credentials")]
+struct AuthenticationRejected;
+
 const INITIAL_SYNC_LIMIT: u32 = 40;
 const MIN_POLL_SECS: u64 = 15;
 const MAX_POLL_SECS: u64 = 300;
-const MAX_IDLE_WINDOW_SECS: u64 = 60;
 
 struct XOAuth2Authenticator {
     payload: String,
@@ -64,33 +69,33 @@ async fn connect_imap_tls(
     let server_name = ServerName::try_from(server.imap_host.clone())
         .map_err(|_| anyhow::anyhow!("Invalid IMAP hostname: {}", server.imap_host))?;
 
-    let tls_stream = tokio::time::timeout(
-        Duration::from_secs(15),
-        connector.connect(server_name, tcp),
-    )
-    .await
-    .context("IMAP TLS handshake timed out")??;
+    let tls_stream =
+        tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
+            .await
+            .context("IMAP TLS handshake timed out")??;
 
-    let client = async_imap::Client::new(tls_stream);
+    let mut client = async_imap::Client::new(tls_stream);
+    read_imap_greeting(&mut client).await?;
     let mut session = match auth_kind {
         AuthKind::OAuth2XOAuth2 => {
             let auth = XOAuth2Authenticator {
                 payload: providers::build_xoauth2_string(email, &secret.secret),
             };
-            tokio::time::timeout(Duration::from_secs(15), client.authenticate("XOAUTH2", auth))
-                .await
-                .context("XOAUTH2 authentication timed out")?
-                .map_err(|(e, _)| anyhow::anyhow!("XOAUTH2 authentication failed: {e}"))?
-        }
-        AuthKind::AppPassword | AuthKind::ImapAuthCode => {
             tokio::time::timeout(
                 Duration::from_secs(15),
-                client.login(&secret.username, &secret.secret),
+                client.authenticate("XOAUTH2", auth),
             )
             .await
-            .context("IMAP login timed out")?
-            .map_err(|(e, _)| anyhow::anyhow!("IMAP login failed: {e}"))?
+            .context("XOAUTH2 authentication timed out")?
+            .map_err(|(e, _)| login_error(e, "XOAUTH2"))?
         }
+        AuthKind::AppPassword | AuthKind::ImapAuthCode => tokio::time::timeout(
+            Duration::from_secs(15),
+            client.login(&secret.username, &secret.secret),
+        )
+        .await
+        .context("IMAP login timed out")?
+        .map_err(|(e, _)| login_error(e, "IMAP LOGIN"))?,
     };
 
     // NetEase 163/126/yeah.net requires RFC 2971 IMAP ID before SELECT INBOX.
@@ -103,10 +108,32 @@ async fn connect_imap_tls(
                 ("vendor", Some("iMail")),
             ]),
         )
-        .await;
+        .await
+        .context("IMAP ID timed out")?;
     }
 
     Ok(session)
+}
+
+async fn read_imap_greeting<T>(client: &mut async_imap::Client<T>) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    // QQ can finish TLS before its IMAP worker is ready to accept commands.
+    let greeting = tokio::time::timeout(Duration::from_secs(15), client.read_response())
+        .await
+        .context("IMAP server greeting timed out")?
+        .map_err(|_| anyhow::anyhow!("Could not read IMAP server greeting"))?;
+    if !matches!(
+        greeting.as_ref().map(|response| response.parsed()),
+        Some(Response::Data {
+            status: Status::Ok,
+            ..
+        })
+    ) {
+        bail!("IMAP server did not greet the client with OK");
+    }
+    Ok(())
 }
 
 /// Tests live IMAPS TLS connectivity & authentication without persisting any secrets to logs.
@@ -123,10 +150,7 @@ pub async fn test_imap_connection(
         expires_at_ts: None,
     };
     let mut session = connect_imap_tls(server, email, auth_kind, &secret).await?;
-    let mbox = tokio::time::timeout(Duration::from_secs(15), session.select("INBOX"))
-        .await
-        .context("SELECT INBOX timed out")?
-        .context("Failed to select INBOX")?;
+    let mbox = examine_inbox(&mut session).await?;
     let summary = format!(
         "TLS 连接成功 · INBOX 共 {} 封邮件 (UIDVALIDITY={})",
         mbox.exists,
@@ -203,7 +227,7 @@ fn format_uid_set(uids: &[u32]) -> String {
     let mut start = sorted[0];
     let mut prev = sorted[0];
     for &u in &sorted[1..] {
-        if u == prev + 1 {
+        if prev.checked_add(1) == Some(u) {
             prev = u;
         } else {
             if start == prev {
@@ -223,90 +247,106 @@ fn format_uid_set(uids: &[u32]) -> String {
     parts.join(",")
 }
 
-/// Fetches only new INBOX messages on an already-authenticated IMAPS session.
-/// Uses sequence-based fetch on initial pull (exact newest N messages regardless of UID magnitude)
-/// and UIDNEXT + lightweight UID probe on incremental syncs to avoid re-downloading bodies.
-async fn fetch_inbox_delta(
-    session: &mut ImapTlsSession,
+// QQ adds a trailing space to UID-only FETCH replies. SEARCH avoids that reply
+// format and transfers only identifiers. Read the command's tagged result as well
+// because async-imap's uid_search treats tagged NO/BAD as an empty result.
+async fn search_uids<T>(session: &mut async_imap::Session<T>, query: &str) -> Result<BTreeSet<u32>>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let tag = session.run_command(format!("UID SEARCH {query}")).await?;
+        let mut uids = BTreeSet::new();
+        let mut got_search_response = false;
+        while let Some(response) = session
+            .read_response()
+            .await
+            .map_err(|_| anyhow::anyhow!("Invalid IMAP UID SEARCH response"))?
+        {
+            match response.parsed() {
+                Response::MailboxData(MailboxDatum::Search(found)) => {
+                    got_search_response = true;
+                    uids.extend(found);
+                }
+                Response::Done {
+                    tag: response_tag,
+                    status,
+                    ..
+                } if response_tag == &tag => {
+                    if *status == Status::Ok && got_search_response {
+                        return Ok(uids);
+                    }
+                    bail!("UID SEARCH returned no usable search result ({status:?})");
+                }
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        bail!("IMAP connection closed during UID SEARCH");
+    })
+    .await
+    .context("UID SEARCH timed out")?
+}
+
+/// Fetches new mail on an already-selected INBOX. UIDNEXT and EXISTS are only
+/// snapshots from EXAMINE, so every check queries the current UIDs directly.
+async fn fetch_inbox_delta<T>(
+    session: &mut async_imap::Session<T>,
+    mbox_info: &async_imap::types::Mailbox,
     account: &Account,
     db: &MailDatabase,
-) -> Result<(usize, Vec<NewMailNotice>)> {
-    let mbox_info = tokio::time::timeout(Duration::from_secs(20), session.select("INBOX"))
-        .await
-        .context("SELECT INBOX timed out")?
-        .context("SELECT INBOX failed")?;
-
+) -> Result<(usize, Vec<NewMailNotice>)>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
     let mut mb = db.get_or_create_inbox(&account.id)?;
-    let had_prior_sync = mb.last_uid > 0;
-    let remote_uid_validity = mbox_info.uid_validity.unwrap_or(1);
+    let remote_uid_validity = mbox_info.uid_validity.context("INBOX has no UIDVALIDITY")?;
 
     if mb.uid_validity != remote_uid_validity && mb.last_uid > 0 {
         info!(account_id = %account.id, "UIDVALIDITY changed, rebuilding local mailbox cursor");
         db.reset_mailbox_for_uidvalidity(&mb.id, remote_uid_validity)?;
-        mb.uid_validity = remote_uid_validity;
         mb.last_uid = 0;
+    }
+    mb.uid_validity = remote_uid_validity;
+    let had_prior_sync = mb.last_uid > 0;
+
+    let query = if had_prior_sync {
+        // In IMAP a reversed range n:* may match the last existing message
+        // even when it is older than n. Filter the search results below.
+        format!("UID {}:*", u64::from(mb.last_uid) + 1)
+    } else if mbox_info.exists > INITIAL_SYNC_LIMIT {
+        initial_seq_range(mbox_info.exists, INITIAL_SYNC_LIMIT)
     } else {
-        mb.uid_validity = remote_uid_validity;
-    }
-
-    if mbox_info.exists == 0 {
-        db.upsert_mailbox(&mb)?;
-        return Ok((0, Vec::new()));
-    }
-
-    // Fast path for incremental sync: if server reports UIDNEXT <= last_uid + 1, no new messages exist.
-    if mb.last_uid > 0 {
-        if let Some(uid_next) = mbox_info.uid_next {
-            if uid_next <= mb.last_uid.saturating_add(1) {
-                return Ok((0, Vec::new()));
-            }
-        }
-    }
-
-    // Decide whether we do a sequence-based initial fetch or an incremental UID fetch.
-    let incremental_uid_set: Option<String> = if mb.last_uid > 0 {
-        let probe_range = format!("{}:*", mb.last_uid.saturating_add(1));
-        let mut new_uids = Vec::new();
-        {
-            let mut probe = tokio::time::timeout(
-                Duration::from_secs(20),
-                session.uid_fetch(&probe_range, "UID"),
-            )
-            .await
-            .context("UID probe timed out")??;
-
-            while let Some(item) = probe.next().await {
-                if let Ok(f) = item {
-                    if let Some(uid) = f.uid {
-                        if uid > mb.last_uid {
-                            new_uids.push(uid);
-                        }
-                    }
-                }
-            }
-        }
-        if new_uids.is_empty() {
-            return Ok((0, Vec::new()));
-        }
-        Some(format_uid_set(&new_uids))
-    } else {
-        None
+        "ALL".to_string()
     };
+    let mut uids = if mb.last_uid == u32::MAX {
+        BTreeSet::new()
+    } else {
+        search_uids(session, &query).await?
+    };
+    uids.retain(|uid| *uid > mb.last_uid);
+    if !had_prior_sync {
+        while uids.len() > INITIAL_SYNC_LIMIT as usize {
+            uids.pop_first();
+        }
+    }
 
     let mut synced = 0usize;
     let mut new_notices = Vec::new();
     let mut max_uid = mb.last_uid;
 
-    // Helper closure to process a single IMAP Fetch record into SQLite
-    let mut process_fetch = |fetch: async_imap::types::Fetch| -> Result<()> {
-        let Some(uid) = fetch.uid else { return Ok(()) };
-        if uid <= mb.last_uid {
-            return Ok(());
-        }
-        let Some(raw) = fetch.body() else { return Ok(()) };
+    let mut process_fetch = |uid, raw: &[u8], fetch: &async_imap::types::Fetch| -> Result<()> {
+        max_uid = max_uid.max(uid);
         let internal_id = format!("{}-{}-{}", account.id, remote_uid_validity, uid);
-        let Ok(parsed) = mime_reader::parse_raw_mime(raw, &internal_id) else {
-            return Ok(());
+        let parsed = match mime_reader::parse_raw_mime(raw, &internal_id) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                warn!(account_id = %account.id, uid, error = %e, "Skipping unreadable MIME");
+                return Ok(());
+            }
         };
         let mut is_read = false;
         let mut is_starred = false;
@@ -363,40 +403,44 @@ async fn fetch_inbox_delta(
                 avatar_path,
             });
         }
-        if uid > max_uid {
-            max_uid = uid;
-        }
         synced += 1;
         Ok(())
     };
 
-    if let Some(uid_set) = incremental_uid_set {
-        let mut fetches = tokio::time::timeout(
-            Duration::from_secs(45),
-            session.uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])"),
-        )
+    let uids: Vec<_> = uids.into_iter().collect();
+    for batch in uids.chunks(INITIAL_SYNC_LIMIT as usize) {
+        let mut missing: BTreeSet<_> = batch.iter().copied().collect();
+        let uid_set = format_uid_set(batch);
+        tokio::time::timeout(Duration::from_secs(45), async {
+            let mut fetches = session
+                .uid_fetch(&uid_set, "(UID FLAGS BODY.PEEK[])")
+                .await?;
+            while let Some(item) = fetches.next().await {
+                // The dependency's parse errors can contain the raw server buffer.
+                let fetch = item.map_err(|_| anyhow::anyhow!("Invalid IMAP FETCH response"))?;
+                if let (Some(uid), Some(raw)) = (fetch.uid, fetch.body()) {
+                    if missing.remove(&uid) {
+                        process_fetch(uid, raw, &fetch)?;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
         .await
         .context("UID FETCH timed out")??;
 
-        while let Some(item) = fetches.next().await {
-            match item {
-                Ok(f) => process_fetch(f)?,
-                Err(e) => warn!("Skipping malformed IMAP fetch item: {e}"),
-            }
-        }
-    } else {
-        let seq_range = initial_seq_range(mbox_info.exists, INITIAL_SYNC_LIMIT);
-        let mut fetches = tokio::time::timeout(
-            Duration::from_secs(45),
-            session.fetch(&seq_range, "(UID FLAGS BODY.PEEK[])"),
-        )
-        .await
-        .context("Initial FETCH timed out")??;
-
-        while let Some(item) = fetches.next().await {
-            match item {
-                Ok(f) => process_fetch(f)?,
-                Err(e) => warn!("Skipping malformed IMAP fetch item: {e}"),
+        if !missing.is_empty() {
+            // Messages may be removed by another client between SEARCH and FETCH.
+            let remaining = search_uids(
+                session,
+                &format!(
+                    "UID {}",
+                    format_uid_set(&missing.iter().copied().collect::<Vec<_>>(),)
+                ),
+            )
+            .await?;
+            if !remaining.is_disjoint(&missing) {
+                bail!("IMAP server did not return the body of a requested message");
             }
         }
     }
@@ -406,14 +450,37 @@ async fn fetch_inbox_delta(
     Ok((synced, new_notices))
 }
 
+fn login_error(error: async_imap::error::Error, command: &str) -> anyhow::Error {
+    if let async_imap::error::Error::No(reason) = error {
+        let reason = reason.to_ascii_lowercase();
+        if [
+            "authenticationfailed",
+            "invalid credentials",
+            "invalid password",
+            "invalid authorization code",
+        ]
+        .iter()
+        .any(|marker| reason.contains(marker))
+        {
+            return AuthenticationRejected.into();
+        }
+    }
+    anyhow::anyhow!("{command} failed")
+}
+
 fn classify_sync_error(err: &anyhow::Error) -> SyncState {
-    let msg = err.to_string();
-    let lower = msg.to_ascii_lowercase();
-    if lower.contains("auth") || lower.contains("login") || lower.contains("credential") {
+    if err.is::<AuthenticationRejected>() {
         SyncState::AuthExpired
     } else {
-        SyncState::Error(msg)
+        SyncState::Error(err.to_string())
     }
+}
+
+async fn examine_inbox(session: &mut ImapTlsSession) -> Result<async_imap::types::Mailbox> {
+    tokio::time::timeout(Duration::from_secs(20), session.examine("INBOX"))
+        .await
+        .context("EXAMINE INBOX timed out")?
+        .map_err(|_| anyhow::anyhow!("Could not open INBOX"))
 }
 
 /// One-shot incremental UID sync for an account's INBOX and stores headers/bodies into SQLite.
@@ -440,7 +507,11 @@ pub async fn sync_account_inbox(
             }
         };
 
-    let result = fetch_inbox_delta(&mut session, account, db).await;
+    let result = async {
+        let mailbox = examine_inbox(&mut session).await?;
+        fetch_inbox_delta(&mut session, &mailbox, account, db).await
+    }
+    .await;
     let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
 
     match result {
@@ -460,7 +531,11 @@ pub async fn sync_account_inbox(
 pub enum SyncEvent {
     AccountUpdated(String),
     NewMessages(Vec<NewMailNotice>),
-    SyncCompleted { account_id: String, fetched: usize },
+    ManualSyncCompleted {
+        account_id: String,
+        request_id: usize,
+        success: bool,
+    },
 }
 
 async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
@@ -474,120 +549,126 @@ async fn wait_for_stop(stop_rx: &mut watch::Receiver<bool>) {
     }
 }
 
-async fn wait_for_account_wake(wake_rx: &mut broadcast::Receiver<Option<String>>, account_id: &str) {
+#[derive(Clone, Copy)]
+enum WakeRequest {
+    Check,
+    Manual(usize),
+}
+
+async fn wait_for_wake(wake_rx: &mut broadcast::Receiver<WakeRequest>) -> WakeRequest {
     loop {
         match wake_rx.recv().await {
-            Ok(None) => return,
-            Ok(Some(ref target)) if target == account_id => return,
-            Ok(Some(_)) => continue,
-            Err(broadcast::error::RecvError::Lagged(_)) => return,
+            Ok(request) => return request,
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
             Err(broadcast::error::RecvError::Closed) => std::future::pending::<()>().await,
         }
     }
 }
 
-enum WaitOutcome {
-    Shutdown,
-    CheckNow { manual: bool },
-    IdleUnsupported,
-    ConnectionLost(String),
+fn is_mail_activity(response: &Response<'_>) -> bool {
+    matches!(
+        response,
+        Response::MailboxData(MailboxDatum::Exists(_) | MailboxDatum::Recent(_))
+    )
 }
 
-async fn wait_with_idle_or_poll(
-    session: &mut Option<ImapTlsSession>,
+async fn wait_for_mail<T>(
+    session: &mut async_imap::Session<T>,
     supports_idle: &mut bool,
-    idle_enabled: bool,
-    poll_secs: u64,
-    account_id: &str,
-    shutdown_rx: &mut broadcast::Receiver<()>,
-    stop_rx: &mut watch::Receiver<bool>,
-    wake_rx: &mut broadcast::Receiver<Option<String>>,
-) -> WaitOutcome {
-    if *supports_idle && idle_enabled {
-        if let Some(sess) = session.take() {
-            let mut idle = sess.idle();
-            match tokio::time::timeout(Duration::from_secs(10), idle.init()).await {
-                Ok(Ok(())) => {
-                    let idle_window = Duration::from_secs(poll_secs.clamp(MIN_POLL_SECS, MAX_IDLE_WINDOW_SECS));
-                    let mut should_shutdown = false;
-                    let mut manual_wake = false;
-                    let mut idle_res = None;
+    poll_interval: Duration,
+) -> Result<()>
+where
+    T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
+{
+    if !*supports_idle {
+        tokio::time::sleep(poll_interval).await;
+        return Ok(());
+    }
 
-                    {
-                        let (idle_fut, stop_src) = idle.wait_with_timeout(idle_window);
-                        tokio::pin!(idle_fut);
-                        tokio::select! {
-                            res = &mut idle_fut => {
-                                idle_res = Some(res);
-                            }
-                            _ = shutdown_rx.recv() => {
-                                should_shutdown = true;
-                                drop(stop_src);
-                            }
-                            _ = wait_for_stop(stop_rx) => {
-                                should_shutdown = true;
-                                drop(stop_src);
-                            }
-                            _ = wait_for_account_wake(wake_rx, account_id) => {
-                                manual_wake = true;
-                                drop(stop_src);
-                                let _ = tokio::time::timeout(Duration::from_secs(2), &mut idle_fut).await;
-                            }
-                        }
-                    }
-
-                    if should_shutdown {
-                        drop(idle);
-                        return WaitOutcome::Shutdown;
-                    }
-
-                    if let Some(Err(e)) = idle_res {
-                        return WaitOutcome::ConnectionLost(format!("IDLE stream error: {e}"));
-                    }
-
-                    match tokio::time::timeout(Duration::from_secs(10), idle.done()).await {
-                        Ok(Ok(restored)) => {
-                            *session = Some(restored);
-                            if let Some(Ok(async_imap::extensions::idle::IdleResponse::NewData(_))) = idle_res {
-                                debug!(account_id = %account_id, "IMAP IDLE pushed new mailbox activity!");
-                            }
-                            return WaitOutcome::CheckNow { manual: manual_wake };
-                        }
-                        Ok(Err(e)) => {
-                            return WaitOutcome::ConnectionLost(format!("IDLE DONE failed: {e}"));
-                        }
-                        Err(_) => {
-                            return WaitOutcome::ConnectionLost("IDLE DONE timed out".into());
-                        }
-                    }
+    let (tag, started, activity) = tokio::time::timeout(Duration::from_secs(10), async {
+        let tag = session.run_command("IDLE").await?;
+        let mut activity = false;
+        while let Some(response) = session.read_response().await? {
+            match response.parsed() {
+                Response::Continue { .. } => return Ok((tag, true, activity)),
+                Response::Done {
+                    tag: response_tag, ..
+                } if response_tag == &tag => {
+                    return Ok((tag, false, activity));
                 }
-                Ok(Err(e)) => {
-                    warn!(account_id = %account_id, error = %e, "Server rejected IMAP IDLE; falling back to fast polling");
-                    *supports_idle = false;
-                    return WaitOutcome::IdleUnsupported;
-                }
-                Err(_) => {
-                    return WaitOutcome::ConnectionLost("IDLE init timed out".into());
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => break,
+                response => activity |= is_mail_activity(response),
+            }
+        }
+        bail!("IMAP connection closed while entering IDLE");
+    })
+    .await
+    .context("IMAP IDLE timed out")??;
+
+    if !started {
+        *supports_idle = false;
+        if !activity {
+            tokio::time::sleep(poll_interval).await;
+        }
+        return Ok(());
+    }
+
+    if !activity {
+        // Keep the polling deadline even if the server sends keepalives.
+        let wait = tokio::time::timeout(poll_interval, async {
+            while let Some(response) = session.read_response().await? {
+                match response.parsed() {
+                    Response::Data {
+                        status: Status::Bye,
+                        ..
+                    } => break,
+                    Response::Done {
+                        tag: response_tag, ..
+                    } if response_tag == &tag => break,
+                    response if is_mail_activity(response) => return Ok(()),
+                    _ => {}
                 }
             }
+            bail!("IMAP connection closed during IDLE");
+        })
+        .await;
+        if let Ok(result) = wait {
+            result?;
         }
     }
 
-    // Fast polling fallback (keeps persistent TLS session alive and checks every poll_secs)
-    let wait = Duration::from_secs(poll_secs.clamp(MIN_POLL_SECS, MAX_POLL_SECS));
-    tokio::select! {
-        _ = tokio::time::sleep(wait) => WaitOutcome::CheckNow { manual: false },
-        _ = shutdown_rx.recv() => WaitOutcome::Shutdown,
-        _ = wait_for_stop(stop_rx) => WaitOutcome::Shutdown,
-        _ = wait_for_account_wake(wake_rx, account_id) => WaitOutcome::CheckNow { manual: true },
-    }
+    tokio::time::timeout(Duration::from_secs(10), async {
+        session.run_command_untagged("DONE").await?;
+        while let Some(response) = session.read_response().await? {
+            match response.parsed() {
+                Response::Done {
+                    tag: response_tag,
+                    status: Status::Ok,
+                    ..
+                } if response_tag == &tag => return Ok(()),
+                Response::Done {
+                    tag: response_tag, ..
+                } if response_tag == &tag => break,
+                Response::Data {
+                    status: Status::Bye,
+                    ..
+                } => break,
+                _ => {}
+            }
+        }
+        bail!("IMAP server did not complete IDLE");
+    })
+    .await
+    .context("IMAP IDLE DONE timed out")?
 }
 
 /// Manages isolated per-account real-time IMAP IDLE + fast-poll sync actors with graceful shutdown.
 pub struct SyncManager {
-    shutdown_tx: broadcast::Sender<()>,
     event_tx: broadcast::Sender<SyncEvent>,
-    wake_tx: broadcast::Sender<Option<String>>,
+    wake_tx: broadcast::Sender<WakeRequest>,
     poll_interval_secs: Arc<AtomicU64>,
     actors: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
@@ -598,11 +679,9 @@ impl SyncManager {
     }
 
     pub fn with_poll_interval(poll_interval_secs: u64) -> Self {
-        let (shutdown_tx, _) = broadcast::channel(8);
         let (event_tx, _) = broadcast::channel(128);
         let (wake_tx, _) = broadcast::channel(32);
         Self {
-            shutdown_tx,
             event_tx,
             wake_tx,
             poll_interval_secs: Arc::new(AtomicU64::new(
@@ -623,13 +702,15 @@ impl SyncManager {
     pub fn set_poll_interval_secs(&self, secs: u64) {
         let clamped = secs.clamp(MIN_POLL_SECS, MAX_POLL_SECS);
         self.poll_interval_secs.store(clamped, Ordering::Relaxed);
-        // Wake running actors so new interval takes effect promptly
-        let _ = self.wake_tx.send(None);
+        self.trigger_sync_now();
     }
 
-    /// Immediately wakes one or all active account sync actors (interrupting IDLE cleanly).
-    pub fn trigger_sync_now(&self, account_id: Option<String>) {
-        let _ = self.wake_tx.send(account_id);
+    pub fn trigger_sync_now(&self) {
+        let _ = self.wake_tx.send(WakeRequest::Check);
+    }
+
+    pub fn request_manual_sync(&self, request_id: usize) {
+        let _ = self.wake_tx.send(WakeRequest::Manual(request_id));
     }
 
     pub fn stop_account_actor(&self, account_id: &str) {
@@ -692,224 +773,133 @@ impl SyncManager {
             map.insert(account.id.clone(), stop_tx);
         }
 
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
         let mut wake_rx = self.wake_tx.subscribe();
         let event_tx = self.event_tx.clone();
         let poll_interval = self.poll_interval_secs.clone();
 
         rt.spawn(async move {
-            let mut session: Option<ImapTlsSession> = None;
-            let mut supports_idle = account.server.idle_enabled;
-            let mut backoff_secs = 3u64;
-            let mut consecutive_failures = 0u32;
-            let mut pending_manual_ack = true; // First startup pull reports completion to UI
+            let mut connection = None;
+            let mut state = SyncState::Syncing;
+            let mut pending_manual = None;
+            let mut failures = 0u32;
+            let mut idle_failures = 0u32;
 
             loop {
-                if *stop_rx.borrow() {
-                    break;
-                }
-
-                // 1. Ensure an authenticated IMAPS TLS session is open
-                if session.is_none() {
-                    let secret = match creds.load(&account.credential_ref) {
-                        Ok(Some(s)) => s,
-                        Ok(None) => {
-                            let _ = db.update_account_sync_state(&account.id, &SyncState::AuthExpired);
-                            let _ = event_tx.send(SyncEvent::AccountUpdated(account.id.clone()));
-                            if pending_manual_ack {
-                                pending_manual_ack = false;
-                                let _ = event_tx.send(SyncEvent::SyncCompleted {
-                                    account_id: account.id.clone(),
-                                    fetched: 0,
-                                });
-                            }
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
-                                _ = shutdown_rx.recv() => break,
-                                _ = wait_for_stop(&mut stop_rx) => break,
-                                _ = wait_for_account_wake(&mut wake_rx, &account.id) => {
-                                    pending_manual_ack = true;
-                                }
-                            }
-                            continue;
+                let attempt = tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx) => break,
+                    result = async {
+                        if connection.is_none() {
+                            let secret = creds.load(&account.credential_ref)?
+                                .ok_or(AuthenticationRejected)?;
+                            let mut session = connect_imap_tls(
+                                &account.server, &account.email, account.auth_kind, &secret,
+                            ).await?;
+                            let supports_idle = if account.server.idle_enabled {
+                                tokio::time::timeout(Duration::from_secs(10), session.capabilities())
+                                    .await
+                                    .context("IMAP CAPABILITY timed out")?
+                                    .map_err(|_| anyhow::anyhow!("IMAP CAPABILITY failed"))?
+                                    .has_str("IDLE")
+                            } else {
+                                false
+                            };
+                            let mailbox = examine_inbox(&mut session).await?;
+                            connection = Some((session, mailbox, supports_idle));
                         }
-                        Err(e) => {
-                            warn!(account_id = %account.id, error = %e, "Failed to load credential");
-                            tokio::select! {
-                                _ = tokio::time::sleep(Duration::from_secs(15)) => {}
-                                _ = shutdown_rx.recv() => break,
-                                _ = wait_for_stop(&mut stop_rx) => break,
-                            }
-                            continue;
-                        }
-                    };
-
-                    if pending_manual_ack || consecutive_failures == 0 {
-                        let _ = db.update_account_sync_state(&account.id, &SyncState::Syncing);
-                    }
-
-                    match connect_imap_tls(&account.server, &account.email, account.auth_kind, &secret).await {
-                        Ok(mut s) => {
-                            if account.server.idle_enabled && supports_idle {
-                                if let Ok(Ok(caps)) = tokio::time::timeout(
-                                    Duration::from_secs(10),
-                                    s.capabilities(),
-                                )
-                                .await
-                                {
-                                    supports_idle = caps.has_str("IDLE");
-                                    info!(
-                                        account_id = %account.id,
-                                        idle = supports_idle,
-                                        "Connected IMAPS TLS session"
-                                    );
-                                }
-                            }
-                            session = Some(s);
-                            backoff_secs = 3;
-                            consecutive_failures = 0;
-                        }
-                        Err(err) => {
-                            consecutive_failures = consecutive_failures.saturating_add(1);
-                            let st = classify_sync_error(&err);
-                            warn!(account_id = %account.id, error = %err, "IMAPS connect error; backing off");
-                            let _ = db.update_account_sync_state(&account.id, &st);
-                            let _ = event_tx.send(SyncEvent::AccountUpdated(account.id.clone()));
-                            if pending_manual_ack {
-                                pending_manual_ack = false;
-                                let _ = event_tx.send(SyncEvent::SyncCompleted {
-                                    account_id: account.id.clone(),
-                                    fetched: 0,
-                                });
-                            }
-                            let jitter: u64 = rand::random::<u64>() % 3;
-                            let wait = Duration::from_secs((backoff_secs + jitter).min(60));
-                            backoff_secs = (backoff_secs * 2).min(60);
-                            tokio::select! {
-                                _ = tokio::time::sleep(wait) => {}
-                                _ = shutdown_rx.recv() => break,
-                                _ = wait_for_stop(&mut stop_rx) => break,
-                                _ = wait_for_account_wake(&mut wake_rx, &account.id) => {
-                                    backoff_secs = 3;
-                                    pending_manual_ack = true;
-                                }
-                            }
-                            continue;
-                        }
-                    }
-                }
-
-                // 2. Fetch delta messages on the live persistent session
-                let fetch_res = {
-                    let s = session.as_mut().expect("session established");
-                    fetch_inbox_delta(s, &account, &db).await
+                        let (session, mailbox, _) = connection.as_mut().expect("connected INBOX");
+                        fetch_inbox_delta(session, mailbox, &account, &db).await
+                    } => result,
                 };
 
-                match fetch_res {
-                    Ok((count, notices)) => {
-                        backoff_secs = 3;
-                        consecutive_failures = 0;
-                        let _ = db.update_account_sync_state(&account.id, &SyncState::ConnectedIdle);
-                        if count > 0 || pending_manual_ack {
-                            let _ = event_tx.send(SyncEvent::AccountUpdated(account.id.clone()));
-                        }
-                        if !notices.is_empty() {
-                            let _ = event_tx.send(SyncEvent::NewMessages(notices));
-                        }
-                        if pending_manual_ack {
-                            pending_manual_ack = false;
-                            let _ = event_tx.send(SyncEvent::SyncCompleted {
-                                account_id: account.id.clone(),
-                                fetched: count,
-                            });
-                        }
+                let next_state = match &attempt {
+                    Ok(_) => {
+                        failures = 0;
+                        SyncState::ConnectedIdle
                     }
                     Err(err) => {
-                        warn!(account_id = %account.id, error = %err, "INBOX delta fetch failed; reconnecting");
-                        session = None;
-                        consecutive_failures = consecutive_failures.saturating_add(1);
-                        if consecutive_failures >= 2 {
-                            let st = classify_sync_error(&err);
-                            let _ = db.update_account_sync_state(&account.id, &st);
-                            let _ = event_tx.send(SyncEvent::AccountUpdated(account.id.clone()));
-                        }
-                        if pending_manual_ack {
-                            pending_manual_ack = false;
-                            let _ = event_tx.send(SyncEvent::SyncCompleted {
-                                account_id: account.id.clone(),
-                                fetched: 0,
-                            });
-                        }
-                        let wait = if consecutive_failures == 1 {
-                            Duration::from_secs(1)
+                        connection = None;
+                        failures = failures.saturating_add(1);
+                        warn!(account_id = %account.id, error = %err, "INBOX check failed");
+                        classify_sync_error(err)
+                    }
+                };
+                let changed = state != next_state;
+                state = next_state;
+                let _ = db.update_account_sync_state(&account.id, &state);
+                if changed || !matches!(&attempt, Ok((0, _))) {
+                    let _ = event_tx.send(SyncEvent::AccountUpdated(account.id.clone()));
+                }
+                let success = attempt.is_ok();
+                if let Ok((_, notices)) = attempt {
+                    if !notices.is_empty() {
+                        let _ = event_tx.send(SyncEvent::NewMessages(notices));
+                    }
+                }
+                if success || failures >= 2 || state == SyncState::AuthExpired {
+                    if let Some(request_id) = pending_manual.take() {
+                        let _ = event_tx.send(SyncEvent::ManualSyncCompleted {
+                            account_id: account.id.clone(),
+                            request_id,
+                            success,
+                        });
+                    }
+                }
+
+                let poll = Duration::from_secs(poll_interval.load(Ordering::Relaxed));
+                let wait = async {
+                    if let Some((session, _, supports_idle)) = connection.as_mut() {
+                        // Repeated IDLE failures often leave normal commands working.
+                        // Poll for one cycle before trying IDLE again.
+                        if idle_failures >= 2 {
+                            tokio::time::sleep(poll).await;
                         } else {
-                            let jitter: u64 = rand::random::<u64>() % 3;
-                            let w = Duration::from_secs((backoff_secs + jitter).min(60));
-                            backoff_secs = (backoff_secs * 2).min(60);
-                            w
+                            wait_for_mail(session, supports_idle, poll).await?;
+                        }
+                    } else {
+                        let secs = if state == SyncState::AuthExpired {
+                            60
+                        } else {
+                            (1u64 << failures.saturating_sub(1).min(6)).min(60)
                         };
-                        tokio::select! {
-                            _ = tokio::time::sleep(wait) => {}
-                            _ = shutdown_rx.recv() => break,
-                            _ = wait_for_stop(&mut stop_rx) => break,
-                            _ = wait_for_account_wake(&mut wake_rx, &account.id) => {
-                                pending_manual_ack = true;
-                            }
-                        }
-                        continue;
+                        tokio::time::sleep(Duration::from_secs(secs)).await;
                     }
-                }
+                    Ok::<_, anyhow::Error>(())
+                };
 
-                // 3. Wait in real-time IMAP IDLE (or fast polling fallback) on the same live session
-                let poll_secs = poll_interval.load(Ordering::Relaxed);
-                match wait_with_idle_or_poll(
-                    &mut session,
-                    &mut supports_idle,
-                    account.server.idle_enabled,
-                    poll_secs,
-                    &account.id,
-                    &mut shutdown_rx,
-                    &mut stop_rx,
-                    &mut wake_rx,
-                )
-                .await
-                {
-                    WaitOutcome::Shutdown => break,
-                    WaitOutcome::CheckNow { manual } => {
-                        if manual {
-                            pending_manual_ack = true;
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stop_rx) => break,
+                    wake = wait_for_wake(&mut wake_rx) => {
+                        // Interrupting an in-flight IDLE leaves the old connection
+                        // unusable. Start with a fresh mailbox for explicit checks.
+                        connection = None;
+                        if let WakeRequest::Manual(request_id) = wake {
+                            pending_manual = Some(request_id);
+                            failures = 0;
+                            idle_failures = 0;
                         }
-                        // Loop immediately runs fetch_inbox_delta on the live session!
                     }
-                    WaitOutcome::IdleUnsupported => {
-                        session = None;
-                    }
-                    WaitOutcome::ConnectionLost(reason) => {
-                        debug!(account_id = %account.id, reason = %reason, "Idle session closed; reconnecting");
-                        session = None;
-                        // Brief 1s pause before clean reconnect (no scary error state on routine server idle kicks)
-                        tokio::select! {
-                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                            _ = shutdown_rx.recv() => break,
-                            _ = wait_for_stop(&mut stop_rx) => break,
-                            _ = wait_for_account_wake(&mut wake_rx, &account.id) => {
-                                pending_manual_ack = true;
+                    result = wait => match result {
+                        Ok(()) => {
+                            if connection.is_some() {
+                                idle_failures = 0;
                             }
+                        }
+                        Err(_) => {
+                            debug!(account_id = %account.id, "IMAP IDLE interrupted; reconnecting");
+                            connection = None;
+                            idle_failures = idle_failures.saturating_add(1);
                         }
                     }
                 }
             }
-
-            if let Some(mut s) = session.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), s.logout()).await;
-            }
-            info!(account_id = %account.id, "Account real-time sync actor stopped cleanly");
+            info!(account_id = %account.id, "Account sync stopped");
         });
     }
 
     pub fn shutdown(&self) {
         self.stop_all_actors();
-        let _ = self.shutdown_tx.send(());
     }
 }
 
@@ -922,6 +912,122 @@ impl Default for SyncManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, duplex};
+
+    async fn mock_command(server: &mut BufReader<DuplexStream>, expected: &str) -> String {
+        let mut command = String::new();
+        assert_ne!(server.read_line(&mut command).await.unwrap(), 0);
+        let (tag, args) = command.trim_end().split_once(' ').unwrap();
+        assert_eq!(args, expected);
+        tag.to_string()
+    }
+
+    async fn mock_session() -> (async_imap::Session<DuplexStream>, BufReader<DuplexStream>) {
+        let (client, server) = duplex(4096);
+        let mut server = BufReader::new(server);
+        let (session, ()) = tokio::join!(
+            async {
+                let mut client = async_imap::Client::new(client);
+                read_imap_greeting(&mut client).await.unwrap();
+                client.login("user", "code").await
+            },
+            async {
+                server.write_all(b"* OK IMAP ready\r\n").await.unwrap();
+                let tag = mock_command(&mut server, "LOGIN \"user\" \"code\"").await;
+                server
+                    .write_all(format!("{tag} OK Logged in\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        );
+        (session.unwrap(), server)
+    }
+
+    #[tokio::test]
+    async fn idle_wakes_and_downloads_new_uid_even_when_uidnext_is_stale() {
+        let (mut session, mut server) = mock_session().await;
+        let db = MailDatabase::open(":memory:").unwrap();
+        let account = Account {
+            id: "sync-test".into(),
+            provider: ProviderKind::QqMail,
+            email: "reader@example.com".into(),
+            display_name: "Test inbox".into(),
+            auth_kind: AuthKind::ImapAuthCode,
+            server: ServerConfig::default(),
+            sync_state: SyncState::Idle,
+            enabled: true,
+            notifications_enabled: true,
+            credential_ref: "test".into(),
+            unread_count: 0,
+            last_sync_at: None,
+        };
+        db.upsert_account(&account).unwrap();
+        let mut inbox = db.get_or_create_inbox(&account.id).unwrap();
+        inbox.uid_validity = 99;
+        inbox.last_uid = 40;
+        db.upsert_mailbox(&inbox).unwrap();
+        let mailbox = async_imap::types::Mailbox {
+            exists: 1,
+            uid_validity: Some(99),
+            uid_next: Some(41),
+            ..Default::default()
+        };
+        let mut supports_idle = true;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    wait_for_mail(&mut session, &mut supports_idle, Duration::from_secs(30)).await.unwrap();
+                    let (count, notices) = fetch_inbox_delta(&mut session, &mailbox, &account, &db).await.unwrap();
+                    assert_eq!(count, 1);
+                    assert_eq!(notices.len(), 1);
+                    assert_eq!(db.get_or_create_inbox(&account.id).unwrap().last_uid, 41);
+                    let (count, notices) = fetch_inbox_delta(&mut session, &mailbox, &account, &db).await.unwrap();
+                    assert_eq!(count, 0);
+                    assert!(notices.is_empty());
+                },
+                async {
+                    let tag = mock_command(&mut server, "IDLE").await;
+                    // QQ may send EXISTS before the continuation while entering IDLE.
+                    server.write_all(b"* 2 EXISTS\r\n+ idling\r\n").await.unwrap();
+                    let mut done = String::new();
+                    server.read_line(&mut done).await.unwrap();
+                    assert_eq!(done, "DONE\r\n");
+                    server.write_all(format!("{tag} OK IDLE done\r\n").as_bytes()).await.unwrap();
+
+                    let tag = mock_command(&mut server, "UID SEARCH UID 41:*").await;
+                    server.write_all(format!("* SEARCH 41\r\n{tag} OK searched\r\n").as_bytes()).await.unwrap();
+                    let tag = mock_command(&mut server, "UID FETCH 41 (UID FLAGS BODY.PEEK[])").await;
+                    let body = "From: sender@example.com\r\nSubject: Delivered\r\n\r\nBody\r\n";
+                    server.write_all(format!(
+                        "* 2 FETCH (UID 41 FLAGS () BODY[] {{{}}}\r\n{body})\r\n{tag} OK fetched\r\n",
+                        body.len()
+                    ).as_bytes()).await.unwrap();
+
+                    let tag = mock_command(&mut server, "UID SEARCH UID 42:*").await;
+                    // A reversed n:* range can still return the latest existing UID.
+                    server.write_all(format!("* SEARCH 41\r\n{tag} OK searched\r\n").as_bytes()).await.unwrap();
+                }
+            );
+        }).await.expect("a push should bypass the polling interval");
+    }
+
+    #[tokio::test]
+    async fn tagged_search_failure_is_not_an_empty_inbox() {
+        let (mut session, mut server) = mock_session().await;
+        tokio::join!(
+            async {
+                assert!(search_uids(&mut session, "UID 41:*").await.is_err());
+            },
+            async {
+                let tag = mock_command(&mut server, "UID SEARCH UID 41:*").await;
+                server
+                    .write_all(format!("{tag} NO temporary failure\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+        );
+    }
 
     #[test]
     fn initial_seq_range_uses_sequence_numbers() {
@@ -936,7 +1042,10 @@ mod tests {
     fn format_uid_set_compacts_contiguous_ranges() {
         assert_eq!(format_uid_set(&[]), "");
         assert_eq!(format_uid_set(&[42]), "42");
-        assert_eq!(format_uid_set(&[105, 101, 102, 103, 107, 102]), "101:103,105,107");
+        assert_eq!(
+            format_uid_set(&[105, 101, 102, 103, 107, 102]),
+            "101:103,105,107"
+        );
     }
 
     #[test]
