@@ -389,9 +389,10 @@ pub struct IMailApp {
     quick_filter: QuickFilter,
     sidebar_collapsed: bool,
 
-    // Smooth damped scroll engines for mail list & message reader
+    // Smooth damped scroll engines for mail list, message reader & settings
     list_scroll: SmoothScroll,
     reader_scroll: SmoothScroll,
+    settings_scroll: SmoothScroll,
 
     // Icon interaction animation epochs
     sync_anim_epoch: usize,
@@ -693,6 +694,7 @@ impl IMailApp {
             sidebar_collapsed: initial_sidebar_collapsed,
             list_scroll: SmoothScroll::new(),
             reader_scroll: SmoothScroll::new(),
+            settings_scroll: SmoothScroll::new(),
             sync_anim_epoch: 0,
             sync_in_flight: false,
             manual_sync: None,
@@ -901,6 +903,25 @@ impl IMailApp {
                         } else {
                             this.reader_scroll.step()
                         };
+                        cx.notify();
+                        active
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn spawn_settings_scroll_ticker(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(12)).await;
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        let active = this.settings_scroll.step();
                         cx.notify();
                         active
                     })
@@ -3371,9 +3392,10 @@ impl IMailApp {
     }
 
     /// Single-column planar settings: Appearance, System/Auto-Start/Tray, Accounts, Persistent Storage.
-    fn render_settings(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_settings(&self, p: Palette, is_dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let s = strings(self.settings.locale);
         let zh = self.settings.locale == Locale::ZhCn;
+        let settings_scrollbar = self.settings_scroll.render_thin_scrollbar(is_dark);
 
         let theme_options = [
             (ThemeMode::Auto, s.theme_auto),
@@ -3382,24 +3404,46 @@ impl IMailApp {
         ];
 
         div()
-            .id("settings-scroll")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .h_full()
-            .overflow_y_scroll()
+            .relative()
             .bg(p.bg_surface)
             .rounded(px(12.0))
-            .px(px(40.0))
-            .py(px(30.0))
-            .flex()
-            .justify_center()
+            .overflow_hidden()
             .child(
                 div()
-                    .w_full()
-                    .max_w(px(640.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(24.0))
+                    .id("settings-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.settings_scroll.handle)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_h_full()
+                            .px(px(40.0))
+                            .py(px(30.0))
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
+                                if dy.abs() > 0.01 {
+                                    cx.stop_propagation();
+                                    if this.settings_scroll.push_wheel(dy, ev.delta.precise()) {
+                                        this.spawn_settings_scroll_ticker(cx);
+                                    }
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_w(px(640.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(24.0))
                     .child(
                         div()
                             .text_size(px(20.0))
@@ -4095,7 +4139,10 @@ impl IMailApp {
                                     ),
                             ),
                     ),
+                            ),
+                    ),
             )
+            .when_some(settings_scrollbar, |el, bar| el.child(bar))
     }
 
     /// High-risk & cache-clear confirmation modal with mandatory double-confirmation checkbox for factory reset.
@@ -5200,12 +5247,13 @@ impl Render for IMailApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .min_h_0()
                             .h_full()
                             .pr(px(8.0))
                             .pb(px(8.0))
                             .pl(if collapsed { px(8.0) } else { px(0.0) })
                             .flex()
-                            .child(self.render_settings(p, cx))
+                            .child(self.render_settings(p, is_dark, cx))
                             .into_any_element()
                     } else if self.accounts.is_empty() {
                         div()
