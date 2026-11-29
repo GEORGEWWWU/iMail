@@ -6,6 +6,10 @@ use tracing::{debug, warn};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProxyKind {
+    /// Bare Windows `host:port` (e.g. Clash/Mihomo/v2ray mixed port `127.0.0.1:7890`):
+    /// tries SOCKS5 first (avoids HTTP CONNECT TLS 1.3 sniffer stalls on non-443 ports like 993),
+    /// then falls back to HTTP CONNECT for HTTP-only proxies.
+    AutoMixed,
     HttpConnect,
     Socks5,
 }
@@ -51,20 +55,47 @@ async fn connect_via_proxy(
     target_port: u16,
 ) -> Result<TcpStream> {
     let proxy_addr = format!("{}:{}", proxy.host, proxy.port);
-    let mut stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&proxy_addr))
-        .await
-        .context("Proxy TCP connection timed out")??;
-    let _ = stream.set_nodelay(true);
-
     match proxy.kind {
+        ProxyKind::AutoMixed => {
+            // Try SOCKS5 first (fast & clean for Clash/Mihomo/v2ray mixed ports on IMAPS 993).
+            if let Ok(mut s) =
+                tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(&proxy_addr))
+                    .await
+                    .context("Proxy TCP connection timed out")?
+            {
+                let _ = s.set_nodelay(true);
+                if socks5_tunnel(&mut s, target_host, target_port).await.is_ok() {
+                    return Ok(s);
+                }
+            }
+            // Fall back to HTTP CONNECT on a fresh socket for HTTP-only proxies.
+            let mut s =
+                tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&proxy_addr))
+                    .await
+                    .context("Proxy TCP connection timed out")??;
+            let _ = s.set_nodelay(true);
+            http_connect_tunnel(&mut s, target_host, target_port).await?;
+            Ok(s)
+        }
         ProxyKind::HttpConnect => {
+            let mut stream =
+                tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&proxy_addr))
+                    .await
+                    .context("Proxy TCP connection timed out")??;
+            let _ = stream.set_nodelay(true);
             http_connect_tunnel(&mut stream, target_host, target_port).await?;
+            Ok(stream)
         }
         ProxyKind::Socks5 => {
+            let mut stream =
+                tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&proxy_addr))
+                    .await
+                    .context("Proxy TCP connection timed out")??;
+            let _ = stream.set_nodelay(true);
             socks5_tunnel(&mut stream, target_host, target_port).await?;
+            Ok(stream)
         }
     }
-    Ok(stream)
 }
 
 async fn http_connect_tunnel(
@@ -207,7 +238,10 @@ pub fn parse_windows_proxy_server(raw: &str) -> Option<ProxyEndpoint> {
 
     // Format A: single proxy "127.0.0.1:7890" or "http://127.0.0.1:7890"
     if !trimmed.contains('=') {
-        return parse_proxy_spec(trimmed);
+        if trimmed.contains("://") {
+            return parse_proxy_spec(trimmed);
+        }
+        return parse_host_port(trimmed, ProxyKind::AutoMixed);
     }
 
     // Format B: per-protocol list "http=127.0.0.1:7890;https=127.0.0.1:7890;socks=127.0.0.1:7891"
@@ -308,7 +342,7 @@ mod tests {
         assert_eq!(
             parse_windows_proxy_server("127.0.0.1:7890"),
             Some(ProxyEndpoint {
-                kind: ProxyKind::HttpConnect,
+                kind: ProxyKind::AutoMixed,
                 host: "127.0.0.1".into(),
                 port: 7890,
             })
