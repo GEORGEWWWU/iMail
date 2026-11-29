@@ -112,8 +112,9 @@ async fn graph_get(path_and_query: &str, access_token: &str) -> Result<(u16, Vec
          Host: {GRAPH_HOST}\r\n\
          Authorization: Bearer {access_token}\r\n\
          Accept: */*\r\n\
-         User-Agent: iMail/1.0.0\r\n\
-         Connection: close\r\n\r\n"
+         User-Agent: iMail/{version}\r\n\
+         Connection: close\r\n\r\n",
+        version = env!("CARGO_PKG_VERSION")
     );
     tls.write_all(req.as_bytes()).await?;
     tls.flush().await?;

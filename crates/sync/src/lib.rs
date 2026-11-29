@@ -214,7 +214,7 @@ where
             Duration::from_secs(5),
             session.id([
                 ("name", Some("iMail")),
-                ("version", Some("1.0.0")),
+                ("version", Some(env!("CARGO_PKG_VERSION"))),
                 ("vendor", Some("iMail")),
             ]),
         )
@@ -1371,7 +1371,11 @@ mod tests {
                     server.write_all(b"* OK Coremail ready\r\n").await.unwrap();
                     let tag = mock_command(&mut server, "LOGIN \"user@126.com\" \"Aa7xK2mQp3bRw9Zn\"").await;
                     server.write_all(format!("{tag} OK Logged in\r\n").as_bytes()).await.unwrap();
-                    let tag = mock_command(&mut server, "ID (\"name\" \"iMail\" \"version\" \"1.0.0\" \"vendor\" \"iMail\")").await;
+                    let id_command = format!(
+                        "ID (\"name\" \"iMail\" \"version\" \"{}\" \"vendor\" \"iMail\")",
+                        env!("CARGO_PKG_VERSION")
+                    );
+                    let tag = mock_command(&mut server, &id_command).await;
                     server.write_all(format!("* ID NIL\r\n{tag} OK ID completed\r\n").as_bytes()).await.unwrap();
                     let tag = mock_command(&mut server, "EXAMINE \"INBOX\"").await;
                     server.write_all(format!("* 2 EXISTS\r\n* OK [UIDVALIDITY 99] UID validity\r\n{tag} OK [READ-ONLY] Examine completed\r\n").as_bytes()).await.unwrap();

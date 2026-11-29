@@ -8,7 +8,7 @@
 
 零 WebView · 零 Electron · 单文件 `iMail-Windows-amd64.exe` · 约 64 MB 内存常驻
 
-[![Version](https://img.shields.io/badge/Release-v1.0.0-168A5B?style=flat-square)](https://github.com/GEORGEWWWU/iMail/releases)
+[![Version](https://img.shields.io/badge/Release-v1.0.1-168A5B?style=flat-square)](https://github.com/GEORGEWWWU/iMail/releases/tag/v1.0.1)
 [![Platform](https://img.shields.io/badge/Windows-amd64-18181B?style=flat-square)](https://github.com/GEORGEWWWU/iMail/releases)
 [![Rust](https://img.shields.io/badge/Rust-Native%20GPUI-168A5B?style=flat-square)](https://github.com/GEORGEWWWU/iMail)
 [![License](https://img.shields.io/badge/License-MIT-52525B?style=flat-square)](LICENSE)
@@ -46,24 +46,27 @@
 **iMail** 只想做好一件事——把你的 QQ / Foxmail、Gmail、Outlook、163 / 126、iCloud 和企业邮箱干净地收进一个极轻的原生窗口里。
 
 - **单文件便携**：全部图标、SQLite FTS5 引擎与 TLS 根证书静态打进单个 `iMail-Windows-amd64.exe`，带走就能跑。
-- **实时收信与系统通知**：持久 TLS **IMAP IDLE** 长连接秒级推送 + 30 秒保活兜底检查，新邮件到达即自动刷新收件箱并弹出带发件人头像的 Windows 通知，点击直达阅读。
+- **自动收信与新邮件通知**：IMAP 邮箱支持 IDLE 长连接及轮询兜底，Outlook 通过 Microsoft Graph 同步收件箱。新邮件可通过 Windows 系统通知和独立的桌面卡片打开，支持切换提示音、调整音量与预览桌面卡片。
 - **数据永不丢失**：邮件索引、配置与加密凭据仓独立存放在非 C 盘根目录的 `iMailData\`，升级、降级或删除程序都不会丢数据，也不占 C 盘空间。
-- **纯净平面美学与丝滑阅读**：自绘沉浸式无边框标题栏、零分割线淡白/纯黑自动主题、阻尼平滑滚动，支持邮件内容全区拖拽框选、`Ctrl+C` 复制与右键菜单。
-- **省心接邮箱**：选好邮箱自动预置后缀（只填账号前缀即可），并内置各平台官网开启 IMAP / 获取授权码的直达入口。
-- **隐私优先**：无内嵌浏览器，剥离邮件脚本，默认拦截远程追踪图片，凭据写入 Windows 凭据管理器 / DPAPI 加密保管。
+- **纯净平面美学与丝滑阅读**：自绘沉浸式无边框标题栏、零分割线淡白/纯黑自动主题、阻尼平滑滚动。富文本阅读器支持行内粗体、链接和标题排版，以及拖拽框选、`Ctrl+C` 复制与右键菜单。
+- **省心接邮箱**：Outlook 支持微软账户一键登录，网易 163 / 126 按邮箱后缀自动配置 IMAP。需要客户端授权码的邮箱可通过内置入口打开官方指引。
+- **隐私优先**：无内嵌浏览器，剥离邮件脚本。阅读器支持按邮件关闭远程图片加载，凭据由 Windows 凭据管理器或 DPAPI 加密保管。
 - **后台安静常驻**：关闭窗口自动收进右下角系统托盘继续实时收信，支持设置 Windows 开机自启。
 
 ---
 
 ## 快速上手
 
-1. 前往 [Releases](https://github.com/GEORGEWWWU/iMail/releases) 下载对应平台产物（当前提供 `iMail-Windows-amd64.exe`），放到任意非 C 盘位置双击运行。
+1. 下载 [Windows x64 便携版](https://github.com/GEORGEWWWU/iMail/releases/latest/download/iMail-Windows-amd64.exe)，放到非 C 盘位置双击运行。[版本说明与 SHA-256 校验文件](https://github.com/GEORGEWWWU/iMail/releases/tag/v1.0.1)
 2. 点击 **连接邮箱账号**，选择你的邮箱服务商：
    - **QQ / Foxmail**：点击内置入口去 QQ 邮箱网页版开启 IMAP，填入 16 位授权码即可。
-   - **Gmail / Outlook**：支持系统浏览器 OAuth 2.0 授权或应用专用密码。
-   - **163 / 126 / iCloud / 企业邮箱**：选择对应模板或自定义 IMAPS 993 服务器。
+   - **Gmail**：使用 Google 应用专用密码，或填写自建 Google Cloud 桌面客户端凭据后进行 OAuth 2.0 授权。
+   - **Outlook**：点击「使用 Microsoft 账户登录」，在系统浏览器完成授权即可同步收件箱。
+   - **163 / 126 / yeah.net**：在网易邮箱开启 IMAP 并生成客户端授权码，将地址和授权码填入 iMail。同一地址可重新连接以更新授权码。
+   - **iCloud / 企业邮箱**：iCloud 使用 Apple App 专用密码。企业邮箱按服务商提供的 IMAP 服务器和凭据配置。
 3. 常用小细节：
    - 阅读区支持自由拖拽框选正文/主题/发件人、`Ctrl+C` 复制、顶栏一键复制与右键菜单。
+   - 右键侧边栏邮箱可复制完整地址。选中邮箱筛选邮件后，也可点击列表顶部的邮箱地址复制。
    - 再次点击列表里正在阅读的邮件，可直接收起阅读面板；列表下滑后右下角会出现回顶部按钮。
    - 点右上角关闭键会隐藏到系统托盘后台常驻，右键托盘图标可快速打开、同步或退出。
 
