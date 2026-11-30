@@ -1,10 +1,11 @@
 use crate::ui::theme::Palette;
 use chrono::{Datelike, Local, TimeZone};
 use domain::{ProviderKind, SyncState};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-/// Renders a uniform 15×15 circular provider avatar (soft light-tinted circle + crisp 9.5px vector SVG)
-/// for the unified mail list when no single account filter is active.
+/// Renders a uniform 15×15 circular provider avatar (brand-tinted or solid black Apple badge + crisp 9.5px vector SVG)
+/// for the unified mail list, message reader, and desktop notification cards.
 pub fn provider_avatar(provider: ProviderKind, is_dark: bool, p: Palette) -> impl IntoElement {
     let (svg_path, bg, fg) = match (provider, is_dark) {
         (ProviderKind::Gmail, false) => ("providers/google.svg", rgba(0xEA433516), rgb(0xEA4335)),
@@ -15,14 +16,16 @@ pub fn provider_avatar(provider: ProviderKind, is_dark: bool, p: Palette) -> imp
         (ProviderKind::Outlook, true) => ("providers/outlook.svg", rgba(0x0078D428), rgb(0x60A5FA)),
         (ProviderKind::NetEase163, false) => ("providers/netease.svg", rgba(0xD9302516), rgb(0xD93025)),
         (ProviderKind::NetEase163, true) => ("providers/netease.svg", rgba(0xE11D4826), rgb(0xFB7185)),
-        (ProviderKind::ICloud, false) => ("providers/icloud.svg", rgba(0x2563EB16), rgb(0x2563EB)),
-        (ProviderKind::ICloud, true) => ("providers/icloud.svg", rgba(0x60A5FA24), rgb(0x60A5FA)),
+        (ProviderKind::ICloud, _) => ("providers/icloud.svg", rgb(0x000000), rgb(0xFFFFFF)),
         (ProviderKind::CustomImap, _) => ("providers/imap.svg", p.bg_field, p.text_secondary),
     };
     div()
         .size(px(15.0))
         .rounded(px(999.0))
         .bg(bg)
+        .when(provider == ProviderKind::ICloud && is_dark, |el| {
+            el.border_1().border_color(rgba(0xFFFFFF26))
+        })
         .flex()
         .items_center()
         .justify_center()
@@ -31,6 +34,7 @@ pub fn provider_avatar(provider: ProviderKind, is_dark: bool, p: Palette) -> imp
             svg()
                 .path(svg_path)
                 .size(px(9.5))
+                .when(provider == ProviderKind::ICloud, |el| el.mb(px(0.5)))
                 .flex_shrink_0()
                 .text_color(fg),
         )

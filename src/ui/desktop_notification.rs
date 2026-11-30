@@ -194,6 +194,7 @@ pub struct DesktopNotificationCard {
     payload: DesktopNotificationPayload,
     shared_theme_mode: Arc<AtomicU8>,
     shared_locale: Arc<AtomicU8>,
+    shared_low_perf: Arc<AtomicBool>,
     main_app: WeakEntity<IMailApp>,
     main_hwnd: Option<isize>,
     is_topmost: Arc<AtomicBool>,
@@ -212,10 +213,11 @@ impl DesktopNotificationCard {
         payload: DesktopNotificationPayload,
         shared_theme_mode: Arc<AtomicU8>,
         shared_locale: Arc<AtomicU8>,
+        shared_low_perf: Arc<AtomicBool>,
         main_app: WeakEntity<IMailApp>,
         main_hwnd: Option<isize>,
         self_hwnd: Option<isize>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let is_topmost = Arc::new(AtomicBool::new(true));
@@ -243,12 +245,17 @@ impl DesktopNotificationCard {
             .detach();
         }
 
+        if !shared_low_perf.load(Ordering::Relaxed) {
+            Self::schedule_uncapped_frame(window, cx);
+        }
+
         Self {
             slot,
             card_id,
             payload,
             shared_theme_mode,
             shared_locale,
+            shared_low_perf,
             main_app,
             main_hwnd,
             is_topmost,
@@ -288,16 +295,29 @@ impl DesktopNotificationCard {
 
     /// Updates the initial topmost state and restarts the enter clock right after
     /// the HWND has been safely configured and revealed outside `App::open_window`.
-    pub fn mark_revealed(&mut self, initially_topmost: bool, cx: &mut Context<Self>) {
+    pub fn mark_revealed(&mut self, initially_topmost: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.is_topmost.store(initially_topmost, Ordering::Relaxed);
         self.hold_timer_epoch = self.hold_timer_epoch.wrapping_add(1);
         self.phase = AnimPhase::Entering {
             started_at: Instant::now(),
         };
+        if !self.shared_low_perf.load(Ordering::Relaxed) {
+            Self::schedule_uncapped_frame(window, cx);
+        }
         cx.notify();
     }
 
-    fn schedule_next_frame(&mut self, cx: &mut Context<Self>) {
+    #[inline]
+    fn schedule_uncapped_frame(window: &Window, cx: &Context<Self>) {
+        let entity_id = cx.entity_id();
+        window.on_next_frame(move |_, cx| cx.notify(entity_id));
+    }
+
+    fn schedule_next_frame(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !self.shared_low_perf.load(Ordering::Relaxed) {
+            Self::schedule_uncapped_frame(window, cx);
+            return;
+        }
         if self.frame_pending {
             return;
         }
@@ -413,7 +433,7 @@ impl Render for DesktopNotificationCard {
         }
 
         if keep_animating {
-            self.schedule_next_frame(cx);
+            self.schedule_next_frame(window, cx);
         }
 
         // Lock-free theme & locale sync (never borrows IMailApp during render/open_window)

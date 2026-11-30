@@ -873,6 +873,18 @@ mod tests {
         db.reset_to_defaults().unwrap();
         assert!(db.list_accounts().unwrap().is_empty());
 
+        // Verify low_performance_mode defaults to false (uncapped) and persists toggles
+        let default_settings = db.load_settings().unwrap();
+        assert!(!default_settings.low_performance_mode);
+
+        let mut custom_settings = default_settings;
+        custom_settings.low_performance_mode = true;
+        db.save_settings(&custom_settings).unwrap();
+        assert!(db.load_settings().unwrap().low_performance_mode);
+
+        db.reset_to_defaults().unwrap();
+        assert!(!db.load_settings().unwrap().low_performance_mode);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

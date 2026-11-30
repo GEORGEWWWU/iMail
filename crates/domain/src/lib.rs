@@ -32,7 +32,7 @@ impl ProviderKind {
             Self::Outlook => 0x0F6CBD,
             Self::QqMail => 0x159B78,
             Self::NetEase163 => 0xD9534F,
-            Self::ICloud => 0x4A90E2,
+            Self::ICloud => 0x000000,
             Self::CustomImap => 0x5A7184,
         }
     }
@@ -338,6 +338,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub ignored_update_version: Option<String>,
+    #[serde(default)]
+    pub low_performance_mode: bool,
 }
 
 impl Default for AppSettings {
@@ -361,6 +363,7 @@ impl Default for AppSettings {
             desktop_notification_sound_enabled: true,
             auto_check_updates: false,
             ignored_update_version: None,
+            low_performance_mode: false,
         }
     }
 }

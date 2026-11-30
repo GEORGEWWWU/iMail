@@ -53,16 +53,18 @@ fn mail_list_width(compact: bool) -> f32 {
     if compact { 290.0 } else { 330.0 }
 }
 
-/// Damped wheel scrolling and a scrollbar that sleeps between movement and fade-out.
+/// Damped wheel scrolling, optional uncapped VSync stepping, and auto-fading overlay scrollbar.
 struct SmoothScroll {
     handle: ScrollHandle,
     target_y: f32,
     current_y: f32,
     scrollbar_opacity: f32,
+    top_btn_opacity: f32,
     last_scroll_at: Option<Instant>,
     last_step_at: Option<Instant>,
     motion_running: bool,
     fade_running: bool,
+    hold_epoch: u64,
 }
 
 impl SmoothScroll {
@@ -72,17 +74,22 @@ impl SmoothScroll {
             target_y: 0.0,
             current_y: 0.0,
             scrollbar_opacity: 0.0,
+            top_btn_opacity: 0.0,
             last_scroll_at: None,
             last_step_at: None,
             motion_running: false,
             fade_running: false,
+            hold_epoch: 0,
         }
     }
 
     fn reset_to_top(&mut self) {
         self.target_y = 0.0;
         self.current_y = 0.0;
+        self.top_btn_opacity = 0.0;
         self.last_scroll_at = None;
+        self.last_step_at = None;
+        self.motion_running = false;
         self.scrollbar_opacity = 0.0;
         self.handle.set_offset(point(px(0.0), px(0.0)));
     }
@@ -133,6 +140,82 @@ impl SmoothScroll {
         }
         self.handle.set_offset(point(px(0.0), px(self.current_y)));
         self.current_y != self.target_y
+    }
+
+    /// Advances scroll motion, return-to-top button opacity, and scrollbar fade at uncapped native refresh rate.
+    /// Returns `(needs_next_frame, motion_just_stopped)`.
+    fn step_uncapped_frame(&mut self, now: Instant, animate_top_btn: bool) -> (bool, bool) {
+        let dt = self
+            .last_step_at
+            .replace(now)
+            .map_or(1.0 / 120.0, |last| now.saturating_duration_since(last).as_secs_f32())
+            .clamp(0.0005, 0.05);
+
+        let mut motion_just_stopped = false;
+        if self.motion_running {
+            let max_y = self.max_scroll_y();
+            self.target_y = self.target_y.clamp(-max_y, 0.0);
+            let delta = self.target_y - self.current_y;
+            if delta.abs() < 0.2 {
+                self.current_y = self.target_y;
+                self.motion_running = false;
+                motion_just_stopped = true;
+            } else {
+                let alpha = 1.0 - (-20.0 * dt).exp();
+                self.current_y = (self.current_y + delta * alpha).clamp(-max_y, 0.0);
+            }
+            self.handle.set_offset(point(px(0.0), px(self.current_y)));
+            self.last_scroll_at = Some(now);
+        } else {
+            let max_y = self.max_scroll_y();
+            let offset: f32 = self.handle.offset().y.into();
+            self.current_y = offset.clamp(-max_y, 0.0);
+        }
+
+        let mut top_btn_animating = false;
+        if animate_top_btn {
+            let want = if -self.current_y > 140.0 { 1.0_f32 } else { 0.0_f32 };
+            let diff = want - self.top_btn_opacity;
+            if diff.abs() < 0.01 {
+                self.top_btn_opacity = want;
+            } else {
+                let alpha = 1.0 - (-18.0 * dt).exp();
+                self.top_btn_opacity = (self.top_btn_opacity + diff * alpha).clamp(0.0, 1.0);
+                top_btn_animating = (want - self.top_btn_opacity).abs() >= 0.01;
+                if !top_btn_animating {
+                    self.top_btn_opacity = want;
+                }
+            }
+        }
+
+        let mut scrollbar_fading = false;
+        if let Some(last_scroll) = self.last_scroll_at {
+            let elapsed = now.saturating_duration_since(last_scroll);
+            if elapsed < SCROLLBAR_HOLD {
+                self.scrollbar_opacity = 1.0;
+            } else if elapsed < SCROLLBAR_HOLD + SCROLLBAR_FADE {
+                let progress = (elapsed - SCROLLBAR_HOLD).as_secs_f32() / SCROLLBAR_FADE.as_secs_f32();
+                self.scrollbar_opacity = (1.0 - progress).clamp(0.0, 1.0);
+                scrollbar_fading = self.scrollbar_opacity > 0.005;
+                if !scrollbar_fading {
+                    self.scrollbar_opacity = 0.0;
+                    self.last_scroll_at = None;
+                    self.fade_running = false;
+                }
+            } else {
+                self.scrollbar_opacity = 0.0;
+                self.last_scroll_at = None;
+                self.fade_running = false;
+            }
+        } else {
+            self.scrollbar_opacity = 0.0;
+        }
+
+        let needs_next_frame = self.motion_running || top_btn_animating || scrollbar_fading;
+        if !needs_next_frame {
+            self.last_step_at = None;
+        }
+        (needs_next_frame, motion_just_stopped)
     }
 
     fn update_scrollbar(&mut self) -> (bool, Option<Duration>) {
@@ -197,6 +280,7 @@ struct ToastState {
     msg: String,
     epoch: usize,
     opacity: f32,
+    started_at: Instant,
 }
 
 #[derive(Clone)]
@@ -382,8 +466,10 @@ pub struct IMailApp {
     desktop_notif_seq: u64,
     shared_theme_mode: Arc<AtomicU8>,
     shared_locale: Arc<AtomicU8>,
+    shared_low_perf: Arc<AtomicBool>,
     minimize_to_tray_flag: Arc<AtomicBool>,
     quit_flag: Arc<AtomicBool>,
+    uncapped_frame_scheduled: bool,
 
     settings: AppSettings,
     #[cfg(windows)]
@@ -727,6 +813,7 @@ impl IMailApp {
 
         let shared_theme_mode = Arc::new(AtomicU8::new(encode_theme_mode(settings.theme)));
         let shared_locale = Arc::new(AtomicU8::new(encode_locale(settings.locale)));
+        let shared_low_perf = Arc::new(AtomicBool::new(settings.low_performance_mode));
 
         let mut app = Self {
             db,
@@ -741,8 +828,10 @@ impl IMailApp {
             desktop_notif_seq: 0,
             shared_theme_mode,
             shared_locale,
+            shared_low_perf,
             minimize_to_tray_flag,
             quit_flag,
+            uncapped_frame_scheduled: false,
             settings,
             #[cfg(windows)]
             update_check: None,
@@ -1044,9 +1133,12 @@ impl IMailApp {
             .store(encode_theme_mode(self.settings.theme), Ordering::Relaxed);
         self.shared_locale
             .store(encode_locale(self.settings.locale), Ordering::Relaxed);
+        self.shared_low_perf
+            .store(self.settings.low_performance_mode, Ordering::Relaxed);
 
         let shared_theme_mode = self.shared_theme_mode.clone();
         let shared_locale = self.shared_locale.clone();
+        let shared_low_perf = self.shared_low_perf.clone();
         let main_hwnd = self.hwnd;
 
         cx.spawn(async move |this, cx| {
@@ -1132,6 +1224,7 @@ impl IMailApp {
                             payload,
                             shared_theme_mode,
                             shared_locale,
+                            shared_low_perf,
                             main_app,
                             main_hwnd,
                             self_hwnd,
@@ -1158,8 +1251,8 @@ impl IMailApp {
                         raw_hwnd,
                         placement,
                     );
-                let _ = handle.update(cx, |card, _, cx| {
-                    card.mark_revealed(initially_topmost, cx);
+                let _ = handle.update(cx, |card, window, cx| {
+                    card.mark_revealed(initially_topmost, window, cx);
                 });
             }
         })
@@ -1356,16 +1449,106 @@ impl IMailApp {
         };
         let precise = event.delta.precise();
         if self.scroll(pane).push_wheel(delta, precise) {
-            self.show_scrollbar(pane, cx);
-            if precise {
-                self.request_pointer_frame(cx);
+            if self.settings.low_performance_mode {
+                self.show_scrollbar(pane, cx);
+                if precise {
+                    self.request_pointer_frame(cx);
+                } else {
+                    self.start_scroll_motion(pane, cx);
+                }
             } else {
-                self.start_scroll_motion(pane, cx);
+                let now = Instant::now();
+                let scroll = self.scroll(pane);
+                scroll.last_scroll_at = Some(now);
+                scroll.scrollbar_opacity = 1.0;
+                if precise {
+                    self.arm_uncapped_scrollbar_hold(pane, cx);
+                } else if !scroll.motion_running {
+                    scroll.motion_running = true;
+                    scroll.last_step_at = Some(now);
+                }
+                cx.notify();
+                return;
             }
         }
         if dismissed {
             cx.notify();
         }
+    }
+
+    fn start_uncapped_scroll_to(&mut self, pane: ScrollPane, target_y: f32, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let scroll = self.scroll(pane);
+        scroll.target_y = target_y;
+        scroll.last_scroll_at = Some(now);
+        scroll.scrollbar_opacity = 1.0;
+        if !scroll.motion_running {
+            scroll.motion_running = true;
+            scroll.last_step_at = Some(now);
+        }
+        cx.notify();
+    }
+
+    fn arm_uncapped_scrollbar_hold(&mut self, pane: ScrollPane, cx: &mut Context<Self>) {
+        let scroll = self.scroll(pane);
+        scroll.hold_epoch = scroll.hold_epoch.wrapping_add(1);
+        let epoch = scroll.hold_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(SCROLLBAR_HOLD + Duration::from_millis(4))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let scroll = this.scroll(pane);
+                if scroll.hold_epoch == epoch
+                    && !scroll.motion_running
+                    && scroll.last_scroll_at.is_some()
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_low_performance_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.settings.low_performance_mode == enabled {
+            return;
+        }
+        let mut next_settings = self.settings.clone();
+        next_settings.low_performance_mode = enabled;
+        if let Err(error) = self.db.save_settings(&next_settings) {
+            let msg = if self.settings.locale == Locale::ZhCn {
+                format!("无法保存低性能模式设置: {error}")
+            } else {
+                format!("Could not save Low Performance Mode setting: {error}")
+            };
+            self.show_toast(false, msg, cx);
+            return;
+        }
+        self.settings = next_settings;
+        self.shared_low_perf.store(enabled, Ordering::Relaxed);
+
+        if enabled {
+            // Hand off any in-flight uncapped scroll motion/scrollbar fade to capped timers
+            for pane in [ScrollPane::MailList, ScrollPane::Reader, ScrollPane::Settings] {
+                let (was_moving, has_bar) = {
+                    let s = self.scroll(pane);
+                    let moving = s.motion_running;
+                    s.motion_running = false;
+                    (moving, s.scrollbar_opacity > 0.01)
+                };
+                if has_bar {
+                    self.show_scrollbar(pane, cx);
+                }
+                if was_moving {
+                    self.start_scroll_motion(pane, cx);
+                }
+            }
+        } else {
+            self.list_scroll.top_btn_opacity =
+                if -self.list_scroll.current_y > 140.0 { 1.0 } else { 0.0 };
+        }
+        cx.notify();
     }
 
     fn request_pointer_frame(&mut self, cx: &mut Context<Self>) {
@@ -1621,22 +1804,42 @@ impl IMailApp {
     fn show_toast(&mut self, ok: bool, msg: impl Into<String>, cx: &mut Context<Self>) {
         self.toast_epoch += 1;
         let epoch = self.toast_epoch;
+        let now = Instant::now();
         self.toast = Some(ToastState {
             ok,
             msg: msg.into(),
             epoch,
             opacity: 0.0,
+            started_at: now,
         });
 
+        if !self.settings.low_performance_mode {
+            // Uncapped mode: `render` drives silky smooth enter/exit via `window.on_next_frame`;
+            // a single wakeup timer fires right when the 2.2s hold ends (0% CPU during hold).
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2385))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.toast.as_ref().is_some_and(|t| t.epoch == epoch) {
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
         cx.spawn(async move |this, cx| {
-            // Smooth fade-in (~180ms)
-            for step in 1..=9 {
-                cx.background_executor().timer(Duration::from_millis(20)).await;
+            // Low-performance mode fade-in (~30 FPS)
+            for step in 1..=6 {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
                 let alive = this
                     .update(cx, |this, cx| {
                         if let Some(ref mut t) = this.toast {
                             if t.epoch == epoch {
-                                t.opacity = step as f32 / 9.0;
+                                t.opacity = step as f32 / 6.0;
                                 cx.notify();
                                 return true;
                             }
@@ -1652,14 +1855,14 @@ impl IMailApp {
             // Hold quietly for 2.2 seconds (0% CPU)
             cx.background_executor().timer(Duration::from_millis(2200)).await;
 
-            // Smooth fade-out (~240ms)
-            for step in (0..12).rev() {
-                cx.background_executor().timer(Duration::from_millis(20)).await;
+            // Low-performance mode fade-out (~30 FPS)
+            for step in (0..8).rev() {
+                cx.background_executor().timer(Duration::from_millis(33)).await;
                 let alive = this
                     .update(cx, |this, cx| {
                         if let Some(ref mut t) = this.toast {
                             if t.epoch == epoch {
-                                t.opacity = step as f32 / 12.0;
+                                t.opacity = step as f32 / 8.0;
                                 if step == 0 {
                                     this.toast = None;
                                 }
@@ -1907,7 +2110,7 @@ impl IMailApp {
              SQLite DB Size: {}\n\
              Accounts Count: {}\n\
              Overview (Inbox/Unread/Starred/All): {:?}\n\
-             Theme: {:?} | Locale: {:?} | AutoStart: {} | TrayOnClose: {}\n\
+             Theme: {:?} | Locale: {:?} | AutoStart: {} | TrayOnClose: {} | LowPerfMode: {}\n\
              Accounts:\n{}\n",
             chrono::Utc::now().to_rfc3339(),
             self.data_dir.display(),
@@ -1918,6 +2121,7 @@ impl IMailApp {
             self.settings.locale,
             self.settings.auto_start_enabled,
             self.settings.minimize_to_tray_on_close,
+            self.settings.low_performance_mode,
             self.accounts
                 .iter()
                 .map(|a| format!(
@@ -1957,24 +2161,29 @@ impl IMailApp {
             ThemeMode::Dark => IconName::Moon,
         };
 
+        let low_perf = self.settings.low_performance_mode;
         let sync_svg = lucide_icon(
             IconName::RefreshCw,
             14.0,
             if self.sync_in_flight { p.accent_green } else { p.text_secondary },
         );
         let sync_icon_el: AnyElement = if self.sync_in_flight {
+            let anim = Animation::new(Duration::from_millis(850)).repeat();
+            let anim = if low_perf { anim.with_max_fps(24.0) } else { anim };
             sync_svg
                 .with_animation(
                     ElementId::Name(format!("sync-loop-{}", self.sync_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(850)).repeat().with_max_fps(24.0),
+                    anim,
                     |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
                 )
                 .into_any_element()
         } else if self.sync_anim_epoch > 0 {
+            let anim = Animation::new(Duration::from_millis(650)).with_easing(ease_in_out);
+            let anim = if low_perf { anim.with_max_fps(60.0) } else { anim };
             sync_svg
                 .with_animation(
                     ElementId::Name(format!("sync-once-{}", self.sync_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(650)).with_max_fps(60.0).with_easing(ease_in_out),
+                    anim,
                     |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
                 )
                 .into_any_element()
@@ -1984,10 +2193,12 @@ impl IMailApp {
 
         let theme_svg = lucide_icon(theme_icon_name, 14.0, p.text_secondary);
         let theme_icon_el: AnyElement = if self.theme_anim_epoch > 0 {
+            let anim = Animation::new(Duration::from_millis(360)).with_easing(ease_out_quint());
+            let anim = if low_perf { anim.with_max_fps(60.0) } else { anim };
             theme_svg
                 .with_animation(
                     ElementId::Name(format!("theme-rot-{}", self.theme_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(360)).with_max_fps(60.0).with_easing(ease_out_quint()),
+                    anim,
                     |svg, delta| {
                         svg.with_transformation(Transformation::rotate(percentage((1.0 - delta) * 0.5)))
                     },
@@ -1999,10 +2210,12 @@ impl IMailApp {
 
         let sidebar_svg = lucide_icon(sidebar_icon_name, 15.0, p.text_secondary);
         let sidebar_icon_el: AnyElement = if self.sidebar_anim_epoch > 0 {
+            let anim = Animation::new(Duration::from_millis(220)).with_easing(ease_in_out);
+            let anim = if low_perf { anim.with_max_fps(60.0) } else { anim };
             sidebar_svg
                 .with_animation(
                     ElementId::Name(format!("sb-anim-{}", self.sidebar_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(220)).with_max_fps(60.0).with_easing(ease_in_out),
+                    anim,
                     |svg, delta| svg.with_transformation(Transformation::alpha(0.35 + 0.65 * delta)),
                 )
                 .into_any_element()
@@ -2036,9 +2249,22 @@ impl IMailApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_collapsed = !this.sidebar_collapsed;
                         this.sidebar_anim_epoch += 1;
+                        let epoch = this.sidebar_anim_epoch;
                         this.sidebar_anim_started = Some(Instant::now());
                         this.settings.sidebar_collapsed = this.sidebar_collapsed;
                         let _ = this.db.save_settings(&this.settings);
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(SIDEBAR_TRANSITION + Duration::from_millis(50))
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.sidebar_anim_epoch == epoch {
+                                    this.sidebar_anim_started = None;
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
                         cx.notify();
                     })),
             )
@@ -2911,14 +3137,24 @@ impl IMailApp {
         ];
 
         let list_scrollbar = self.list_scroll.render_thin_scrollbar(is_dark);
-        // Keep the full scroll extent, but build only rows near the viewport.
         let row_count = self.messages.len();
-        let visible_count = (viewport_height / MAIL_ROW_STRIDE).ceil() as usize + 4;
-        let offset: f32 = self.list_scroll.handle.offset().y.into();
-        let first_row = ((-offset / MAIL_ROW_STRIDE) as usize)
-            .saturating_sub(2)
-            .min(row_count.saturating_sub(visible_count));
-        let last_row = (first_row + visible_count).min(row_count);
+        let (first_row, last_row) = if self.settings.low_performance_mode {
+            // In Low Performance Mode, keep scroll extent while building only rows near the viewport.
+            let visible_count = (viewport_height / MAIL_ROW_STRIDE).ceil() as usize + 4;
+            let offset: f32 = self.list_scroll.handle.offset().y.into();
+            let first = ((-offset / MAIL_ROW_STRIDE) as usize)
+                .saturating_sub(2)
+                .min(row_count.saturating_sub(visible_count));
+            let last = (first + visible_count).min(row_count);
+            (first, last)
+        } else {
+            (0, row_count)
+        };
+        let top_btn_opacity = if self.settings.low_performance_mode {
+            if -self.list_scroll.current_y > 140.0 { 1.0 } else { 0.0 }
+        } else {
+            self.list_scroll.top_btn_opacity
+        };
 
         div()
             .w(px(mail_list_width(compact)))
@@ -3206,7 +3442,7 @@ impl IMailApp {
                     )
                     .when_some(list_scrollbar, |el, bar| el.child(bar))
                     // Reveal the return-to-top button once the first few rows are off screen.
-                    .when(-self.list_scroll.current_y > 140.0, |el| {
+                    .when(top_btn_opacity > 0.01, |el| {
                         el.child(
                             div()
                                 .id("inbox-scroll-top-btn")
@@ -3219,6 +3455,7 @@ impl IMailApp {
                                 .bg(p.bg_surface)
                                 .hover(|st| st.bg(p.bg_hover))
                                 .active(|st| st.bg(p.bg_selected))
+                                .opacity(top_btn_opacity)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -3234,9 +3471,13 @@ impl IMailApp {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.list_scroll.target_y = 0.0;
-                                    this.show_scrollbar(ScrollPane::MailList, cx);
-                                    this.start_scroll_motion(ScrollPane::MailList, cx);
+                                    if this.settings.low_performance_mode {
+                                        this.list_scroll.target_y = 0.0;
+                                        this.show_scrollbar(ScrollPane::MailList, cx);
+                                        this.start_scroll_motion(ScrollPane::MailList, cx);
+                                    } else {
+                                        this.start_uncapped_scroll_to(ScrollPane::MailList, 0.0, cx);
+                                    }
                                 })),
                         )
                     }),
@@ -4681,7 +4922,11 @@ impl IMailApp {
                     this.heatmap_hovered = hovered;
                     cx.notify();
                 } else if hovered.is_some() {
-                    this.request_pointer_frame(cx);
+                    if this.settings.low_performance_mode {
+                        this.request_pointer_frame(cx);
+                    } else {
+                        cx.notify();
+                    }
                 }
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
@@ -5308,6 +5553,46 @@ impl IMailApp {
                                                             this.minimize_to_tray_flag.store(next, Ordering::Relaxed);
                                                             let _ = this.db.save_settings(&this.settings);
                                                             cx.notify();
+                                                        })),
+                                                    ),
+                                            )
+                                            // Low performance mode (OFF by default -> uncapped native FPS; ON -> frame rate caps & low-end optimizations)
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(12.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.text_primary)
+                                                                    .child(s.low_perf_mode_label),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.0))
+                                                                    .text_color(p.text_muted)
+                                                                    .child(s.low_perf_mode_desc),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Self::render_flat_switch(
+                                                            "toggle-low-perf-mode",
+                                                            self.settings.low_performance_mode,
+                                                            p,
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.set_low_performance_mode(
+                                                                !this.settings.low_performance_mode,
+                                                                cx,
+                                                            );
                                                         })),
                                                     ),
                                             ),
@@ -6466,6 +6751,10 @@ impl IMailApp {
                                                     this.settings.minimize_to_tray_on_close,
                                                     Ordering::Relaxed,
                                                 );
+                                                this.shared_low_perf.store(
+                                                    this.settings.low_performance_mode,
+                                                    Ordering::Relaxed,
+                                                );
                                                 this.sidebar_collapsed = this.settings.sidebar_collapsed;
                                                 sync_component_theme(this.settings.theme, window, cx);
                                                 this.selected_message_id = None;
@@ -7542,7 +7831,56 @@ impl IMailApp {
 
 impl Render for IMailApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.uncapped_frame_scheduled = false;
         self.scale_factor = window.scale_factor();
+        let low_perf = self.settings.low_performance_mode;
+        if !low_perf {
+            let now = Instant::now();
+            let mut needs_next_frame = false;
+
+            let (list_active, list_stopped) = self.list_scroll.step_uncapped_frame(now, true);
+            needs_next_frame |= list_active;
+            if list_stopped {
+                self.arm_uncapped_scrollbar_hold(ScrollPane::MailList, cx);
+            }
+
+            let (reader_active, reader_stopped) = self.reader_scroll.step_uncapped_frame(now, false);
+            needs_next_frame |= reader_active;
+            if reader_stopped {
+                self.arm_uncapped_scrollbar_hold(ScrollPane::Reader, cx);
+            }
+
+            let (settings_active, settings_stopped) =
+                self.settings_scroll.step_uncapped_frame(now, false);
+            needs_next_frame |= settings_active;
+            if settings_stopped {
+                self.arm_uncapped_scrollbar_hold(ScrollPane::Settings, cx);
+            }
+
+            if let Some(ref mut toast) = self.toast {
+                let elapsed = now.saturating_duration_since(toast.started_at).as_secs_f32();
+                if elapsed < 0.18 {
+                    toast.opacity = (elapsed / 0.18).clamp(0.0, 1.0);
+                    needs_next_frame = true;
+                } else if elapsed < 2.38 {
+                    toast.opacity = 1.0;
+                } else if elapsed < 2.62 {
+                    toast.opacity = (1.0 - (elapsed - 2.38) / 0.24).clamp(0.0, 1.0);
+                    needs_next_frame = true;
+                } else {
+                    self.toast = None;
+                }
+            }
+
+            if needs_next_frame && !self.uncapped_frame_scheduled {
+                self.uncapped_frame_scheduled = true;
+                let entity_id = cx.entity_id();
+                window.on_next_frame(move |_, cx| {
+                    cx.notify(entity_id);
+                });
+            }
+        }
+
         let (p, is_dark) = Palette::resolve(self.settings.theme, window.appearance());
         let vp_width: f32 = window.viewport_size().width.into();
         let compact = vp_width < 1080.0;
@@ -7561,24 +7899,61 @@ impl Render for IMailApp {
         }
 
         let sidebar_visible = self.sidebar_anim_started
-            .is_some_and(|started| started.elapsed() < SIDEBAR_TRANSITION);
-        let sidebar = div().h_full().flex_shrink_0().overflow_hidden()
-            .when(!collapsed || sidebar_visible, |el| el.child(self.render_sidebar(p, cx)));
+            .is_some_and(|started| started.elapsed() < SIDEBAR_TRANSITION + Duration::from_millis(40));
         let animated_sidebar = if sidebar_visible {
-            sidebar
-                .with_animation(
-                    ElementId::Name(format!("sb-slide-{}", self.sidebar_anim_epoch).into()),
-                    Animation::new(SIDEBAR_TRANSITION)
-                        .with_max_fps(60.0)
-                        .with_easing(ease_out_quint()),
-                    move |el, progress| {
-                        let visible = if collapsed { 1.0 - progress } else { progress };
-                        el.w(px(SIDEBAR_WIDTH * visible)).opacity(visible)
-                    },
-                )
-                .into_any_element()
+            if low_perf {
+                div()
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(self.render_sidebar(p, cx))
+                    .with_animation(
+                        ElementId::Name(format!("sb-slide-{}", self.sidebar_anim_epoch).into()),
+                        Animation::new(SIDEBAR_TRANSITION)
+                            .with_max_fps(60.0)
+                            .with_easing(ease_out_quint()),
+                        move |el, progress| {
+                            let visible = if collapsed { 1.0 - progress } else { progress };
+                            el.w(px(SIDEBAR_WIDTH * visible)).opacity(visible)
+                        },
+                    )
+                    .into_any_element()
+            } else {
+                let sliding_child = div()
+                    .w(px(SIDEBAR_WIDTH))
+                    .h_full()
+                    .child(self.render_sidebar(p, cx))
+                    .with_animation(
+                        ElementId::Name(format!("sb-inner-{}", self.sidebar_anim_epoch).into()),
+                        Animation::new(SIDEBAR_TRANSITION).with_easing(ease_out_quint()),
+                        move |el, progress| {
+                            let visible = if collapsed { 1.0 - progress } else { progress };
+                            el.ml(px(-20.0 * (1.0 - visible))).opacity(visible)
+                        },
+                    );
+                div()
+                    .h_full()
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(sliding_child)
+                    .with_animation(
+                        ElementId::Name(format!("sb-slide-{}", self.sidebar_anim_epoch).into()),
+                        Animation::new(SIDEBAR_TRANSITION).with_easing(ease_out_quint()),
+                        move |el, progress| {
+                            let visible = if collapsed { 1.0 - progress } else { progress };
+                            el.w(px(SIDEBAR_WIDTH * visible))
+                        },
+                    )
+                    .into_any_element()
+            }
         } else {
-            sidebar.w(px(if collapsed { 0.0 } else { SIDEBAR_WIDTH })).into_any_element()
+            div()
+                .h_full()
+                .flex_shrink_0()
+                .overflow_hidden()
+                .w(px(if collapsed { 0.0 } else { SIDEBAR_WIDTH }))
+                .when(!collapsed, |el| el.child(self.render_sidebar(p, cx)))
+                .into_any_element()
         };
 
         div()
