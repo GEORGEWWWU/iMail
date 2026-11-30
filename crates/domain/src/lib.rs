@@ -334,6 +334,10 @@ pub struct AppSettings {
     pub desktop_notification_enabled: bool,
     #[serde(default = "default_true")]
     pub desktop_notification_sound_enabled: bool,
+    #[serde(default)]
+    pub auto_check_updates: bool,
+    #[serde(default)]
+    pub ignored_update_version: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -355,6 +359,8 @@ impl Default for AppSettings {
             notification_sound_id: default_sound_id(),
             desktop_notification_enabled: true,
             desktop_notification_sound_enabled: true,
+            auto_check_updates: false,
+            ignored_update_version: None,
         }
     }
 }

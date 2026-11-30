@@ -2,6 +2,9 @@ use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 use tracing::{info, warn};
 
+#[cfg(windows)]
+pub mod update;
+
 const TRAY_ICON_RGBA: &[u8] = include_bytes!("../../../assets/imail-tray-32.rgba");
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/imail-icon-256.png");
 pub const IMAIL_AUMID: &str = "iMail.Desktop";

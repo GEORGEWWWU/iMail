@@ -6,6 +6,8 @@ use crate::ui::desktop_notification::{
     NOTIF_SLOT_STRIDE, encode_locale, encode_theme_mode,
 };
 use crate::ui::theme::{Palette, lucide_icon};
+#[cfg(windows)]
+use crate::ui::update_window::UpdateWindow;
 use domain::*;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ElementExt as BaseElementExt, SelectableText, TextSelection};
@@ -369,6 +371,10 @@ pub struct IMailApp {
     quit_flag: Arc<AtomicBool>,
 
     settings: AppSettings,
+    #[cfg(windows)]
+    update_check: Option<bool>,
+    #[cfg(windows)]
+    update_window: Option<WindowHandle<UpdateWindow>>,
     accounts: Vec<Account>,
     messages: Vec<MessageSummary>,
     total_messages: usize,
@@ -724,6 +730,10 @@ impl IMailApp {
             minimize_to_tray_flag,
             quit_flag,
             settings,
+            #[cfg(windows)]
+            update_check: None,
+            #[cfg(windows)]
+            update_window: None,
             accounts: Vec::new(),
             messages: Vec::new(),
             total_messages: 0,
@@ -805,8 +815,154 @@ impl IMailApp {
         if auto_preview_notif {
             app.preview_desktop_notification_card(cx);
         }
+        #[cfg(windows)]
+        if app.settings.auto_check_updates {
+            app.check_for_updates(false, window, cx);
+        }
 
         app
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn show_update_result(&mut self, success: bool, cx: &mut Context<Self>) {
+        let message = match (success, self.settings.locale == Locale::ZhCn) {
+            (true, true) => format!("iMail 已更新到 v{}", crate::updater::CURRENT_VERSION),
+            (true, false) => format!("iMail was updated to v{}", crate::updater::CURRENT_VERSION),
+            (false, true) => "更新失败，已恢复原版本".into(),
+            (false, false) => "The update failed. The previous version was restored.".into(),
+        };
+        self.show_toast(success, message, cx);
+    }
+
+    #[cfg(windows)]
+    fn check_for_updates(&mut self, manual: bool, window: &Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.update_window.take() {
+            if handle
+                .update(cx, |_, window, _| window.activate_window())
+                .is_ok()
+            {
+                self.update_window = Some(handle);
+                return;
+            }
+        }
+        if let Some(existing) = &mut self.update_check {
+            *existing |= manual;
+            return;
+        }
+        self.update_check = Some(manual);
+        let display = window.display(cx).map(|display| display.id());
+        let task = self.rt.spawn_blocking(crate::updater::check);
+        cx.spawn(async move |view, cx| {
+            let result = task.await.map_err(anyhow::Error::from).and_then(|result| result);
+            let weak = view.clone();
+            let _ = view.update(cx, |this, cx| {
+                let manual = this.update_check.take().unwrap_or(false);
+                cx.notify();
+                if !manual && !this.settings.auto_check_updates {
+                    return;
+                }
+                let zh = this.settings.locale == Locale::ZhCn;
+                let (ok, message) = match result {
+                    Ok(Some(release)) if this.settings.ignored_update_version.as_deref() != Some(&release.version.to_string()) => {
+                        let version = release.version.to_string();
+                        let bounds = Bounds::centered(display, size(px(480.0), px(232.0)), cx);
+                        let locale = this.settings.locale;
+                        let theme = this.settings.theme;
+                        let runtime = this.rt.clone();
+                        let quit = this.quit_flag.clone();
+                        let result = cx.open_window(
+                            WindowOptions {
+                                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                                display_id: display,
+                                is_resizable: false,
+                                is_minimizable: false,
+                                kind: WindowKind::Normal,
+                                titlebar: Some(TitlebarOptions {
+                                    title: Some(if zh { "iMail 软件更新" } else { "iMail Software Update" }.into()),
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                            |_, cx| cx.new(|_| UpdateWindow::new(release, locale, theme, runtime, quit, move |cx| {
+                                weak.update(cx, |app, cx| {
+                                    let mut settings = app.settings.clone();
+                                    settings.ignored_update_version = Some(version.clone());
+                                    if let Err(error) = app.db.save_settings(&settings) {
+                                        tracing::warn!(%error, "Could not save ignored iMail update");
+                                        return false;
+                                    }
+                                    app.settings = settings;
+                                    cx.notify();
+                                    true
+                                }).unwrap_or(false)
+                            })),
+                        );
+                        match result {
+                            Ok(handle) => {
+                                this.update_window = Some(handle);
+                                return;
+                            }
+                            Err(error) => {
+                                tracing::warn!(%error, "Could not open the update window");
+                                (false, if zh { "无法打开更新窗口" } else { "Could not open the update window" })
+                            }
+                        }
+                    }
+                    Ok(Some(_)) => (true, if zh { "已忽略这个版本" } else { "This version was skipped" }),
+                    Ok(None) => (true, if zh { "iMail 已是最新版本" } else { "iMail is up to date" }),
+                    Err(error) => {
+                        tracing::warn!(%error, "Could not check for iMail updates");
+                        (false, if zh { "检查更新失败，请检查网络后重试" } else { "Update check failed. Check your connection and try again." })
+                    }
+                };
+                if manual {
+                    this.show_toast(ok, message, cx);
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    #[cfg(windows)]
+    fn render_update_settings(&self, p: Palette, zh: bool, cx: &mut Context<Self>) -> Div {
+        let checking = self.update_check.is_some();
+        div().p(px(15.0)).rounded(px(12.0)).bg(p.bg_subtle)
+            .flex().flex_col().gap(px(12.0))
+            .child(div().flex().items_center().justify_between().gap(px(12.0))
+                .child(div().flex().items_center().gap(px(8.0))
+                    .child(div().text_size(px(13.0)).font_weight(FontWeight::SEMIBOLD).text_color(p.text_primary)
+                        .child(if zh { "软件更新" } else { "Software Update" }))
+                    .child(div().text_size(px(12.0)).text_color(p.text_secondary)
+                        .child(format!("v{}", crate::updater::display_version()))))
+                .child(div().id("check-for-updates").px(px(12.0)).py(px(6.0)).rounded(px(7.0)).bg(p.bg_field)
+                    .text_size(px(12.5)).text_color(p.text_primary)
+                    .hover(move |style| style.bg(p.bg_hover)).cursor_pointer()
+                    .child(match (checking, zh) {
+                        (true, true) => "正在检查…",
+                        (true, false) => "Checking…",
+                        (false, true) => "检查更新",
+                        (false, false) => "Check for updates",
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.check_for_updates(true, window, cx)))))
+            .child(div().flex().items_center().justify_between().gap(px(12.0))
+                .child(div().flex().flex_col().gap(px(2.0))
+                    .child(div().text_size(px(12.5)).text_color(p.text_primary)
+                        .child(if zh { "自动检查更新" } else { "Check for updates automatically" }))
+                    .child(div().text_size(px(11.5)).text_color(p.text_secondary)
+                        .child(if zh { "启动 iMail 时检查，有新版本时弹窗提醒。" } else { "Check at startup and show a window when an update is available." })))
+                .child(Self::render_flat_switch("toggle-auto-update", self.settings.auto_check_updates, p)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let mut settings = this.settings.clone();
+                        settings.auto_check_updates = !settings.auto_check_updates;
+                        if let Err(error) = this.db.save_settings(&settings) {
+                            tracing::warn!(%error, "Could not save automatic update setting");
+                            let message = if this.settings.locale == Locale::ZhCn { "无法保存更新设置" } else { "Could not save update settings" };
+                            this.show_toast(false, message, cx);
+                            return;
+                        }
+                        this.settings = settings;
+                        cx.notify();
+                    }))))
     }
 
     /// Deep-links directly to a specific message by ID (used when clicking a Windows Toast notification).
@@ -4657,6 +4813,10 @@ impl IMailApp {
         let s = strings(self.settings.locale);
         let zh = self.settings.locale == Locale::ZhCn;
         let settings_scrollbar = self.settings_scroll.render_thin_scrollbar(is_dark);
+        #[cfg(windows)]
+        let update_settings = Some(self.render_update_settings(p, zh, cx));
+        #[cfg(not(windows))]
+        let update_settings = None::<Div>;
 
         let today = Local::now().date_naive();
         let today_count = self.mail_count_on(today);
@@ -4842,6 +5002,7 @@ impl IMailApp {
                                                     })),
                                             ),
                                     )
+                                    .children(update_settings)
                                     // Section 1: KPI Metrics Strip
                                     .child(
                                         div()

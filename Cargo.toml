@@ -12,7 +12,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 
 [workspace.dependencies]
@@ -59,6 +59,9 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+semver = "1.0"
+sha2.workspace = true
+url.workspace = true
 
 [profile.release]
 opt-level = "s"

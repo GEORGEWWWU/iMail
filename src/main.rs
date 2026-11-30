@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod updater;
+
 mod i18n;
 mod ui;
 
@@ -127,6 +130,26 @@ fn extract_win32_hwnd(window: &Window) -> Option<isize> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    let (update_ready, update_failed) = {
+        let mut args = std::env::args_os().skip(1);
+        match args.next().as_deref().and_then(std::ffi::OsStr::to_str) {
+            Some("--install-update") => {
+                if let Err(error) = updater::run_installer(args) {
+                    eprintln!("{error:#}");
+                }
+                return;
+            }
+            Some(mode @ ("--update-ready" | "--update-failed")) => (
+                args.next().map(std::path::PathBuf::from).zip(
+                    args.next()
+                        .and_then(|arg| arg.to_str()?.parse::<u32>().ok()),
+                ),
+                mode == "--update-failed",
+            ),
+            _ => (None, false),
+        }
+    };
     let launch = parse_args();
     let silent_startup = launch.silent_startup && launch.open_msg_id.is_none();
 
@@ -161,7 +184,9 @@ fn main() {
     let _ = platform_windows::consume_pending_open_msg(&data_dir);
 
     // Register AUMID (with iMail AppIcon) and `imail://` protocol handler in HKCU (zero admin needed)
-    let _ = platform_windows::register_windows_toast_and_protocol(&data_dir);
+    if !launch.allow_multi {
+        let _ = platform_windows::register_windows_toast_and_protocol(&data_dir);
+    }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -211,6 +236,8 @@ fn main() {
             let tray_flag = minimize_to_tray.clone();
             let quit_flag = quit_requested.clone();
             let tray_handle = tray.clone();
+            #[cfg(windows)]
+            let update_ready = update_ready.clone();
 
             cx.spawn(async move |cx| {
                 cx.open_window(
@@ -259,7 +286,7 @@ fn main() {
                                 })
                                 .detach();
                             }
-                            IMailApp::new(
+                            let mut app = IMailApp::new(
                                 db_clone,
                                 creds_clone,
                                 sync_clone,
@@ -274,12 +301,24 @@ fn main() {
                                 tray_handle,
                                 window,
                                 cx,
-                            )
+                            );
+                            #[cfg(windows)]
+                            if update_ready.is_some() || update_failed {
+                                app.show_update_result(!update_failed, cx);
+                            }
+                            app
                         });
                         cx.new(|cx| Root::new(view, window, cx))
                     },
                 )
                 .expect("failed to open iMail window");
+                #[cfg(windows)]
+                if let Some((directory, installer_pid)) = update_ready {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(300))
+                        .await;
+                    updater::finish_restart(directory, installer_pid, !update_failed);
+                }
             })
             .detach();
         });
