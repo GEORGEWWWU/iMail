@@ -322,6 +322,8 @@ pub struct AppSettings {
     pub auto_start_silent: bool,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub pinned_sidebar_accounts: Vec<String>,
     #[serde(default = "default_true")]
     pub notification_sound_enabled: bool,
     #[serde(default = "default_sound_volume")]
@@ -347,6 +349,7 @@ impl Default for AppSettings {
             auto_start_enabled: false,
             auto_start_silent: false,
             sidebar_collapsed: false,
+            pinned_sidebar_accounts: Vec::new(),
             notification_sound_enabled: true,
             notification_sound_volume: 50,
             notification_sound_id: default_sound_id(),

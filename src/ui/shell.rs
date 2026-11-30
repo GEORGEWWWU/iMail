@@ -377,6 +377,7 @@ pub struct IMailApp {
     nav: NavSection,
     quick_filter: QuickFilter,
     sidebar_collapsed: bool,
+    sidebar_accounts_scroll: ScrollHandle,
 
     // Smooth damped scroll engines for mail list, message reader & settings
     list_scroll: SmoothScroll,
@@ -730,6 +731,7 @@ impl IMailApp {
             nav,
             quick_filter: QuickFilter::All,
             sidebar_collapsed: initial_sidebar_collapsed,
+            sidebar_accounts_scroll: ScrollHandle::new(),
             list_scroll: SmoothScroll::new(),
             reader_scroll: SmoothScroll::new(),
             settings_scroll: SmoothScroll::new(),
@@ -2094,6 +2096,167 @@ impl IMailApp {
             )
     }
 
+    fn toggle_sidebar_account_pin(&mut self, account_id: &str, cx: &mut Context<Self>) {
+        let mut settings = self.settings.clone();
+        let pins = &mut settings.pinned_sidebar_accounts;
+        let pinning = !pins.iter().any(|id| id == account_id);
+        if pinning {
+            pins.insert(0, account_id.to_owned());
+        } else {
+            pins.retain(|id| id != account_id);
+        }
+
+        if let Err(error) = self.db.save_settings(&settings) {
+            let label = strings(self.settings.locale).pin_sidebar_account_failed;
+            self.show_toast(false, format!("{label}: {error}"), cx);
+            return;
+        }
+        self.settings = settings;
+        if pinning {
+            self.sidebar_accounts_scroll.set_offset(point(px(0.0), px(0.0)));
+        }
+        cx.notify();
+    }
+
+    fn render_sidebar_accounts(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let s = strings(self.settings.locale);
+        let pins: HashMap<_, _> = self.settings.pinned_sidebar_accounts.iter().enumerate()
+            .map(|(rank, id)| (id.as_str(), rank))
+            .collect();
+        // Keep each row's original account index so reordering never changes the active filter.
+        let mut accounts: Vec<_> = self.accounts.iter().enumerate().collect();
+        accounts.sort_unstable_by_key(|(index, account)| {
+            (pins.get(account.id.as_str()).copied().unwrap_or(usize::MAX), *index)
+        });
+        let fade_scroll = self.sidebar_accounts_scroll.clone();
+        let fade = linear_gradient(
+            180.0,
+            linear_color_stop(p.bg_rail.alpha(0.0), 0.0),
+            linear_color_stop(p.bg_rail, 1.0),
+        );
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("sidebar-account-scroll")
+                    .size_full()
+                    .overflow_x_hidden()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_accounts_scroll)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(accounts.into_iter().map(|(index, account)| {
+                                let active = self.nav == NavSection::Account(index);
+                                let pinned = pins.contains_key(account.id.as_str());
+                                let app = cx.weak_entity();
+                                let email = account.email.clone();
+                                let account_id = account.id.clone();
+                                let filter_id = account_id.clone();
+                                let pin_label = if pinned { s.unpin_sidebar_account } else { s.pin_sidebar_account };
+
+                                div()
+                                    .id(SharedString::from(format!("acc-nav-{}", account.id)))
+                                    .h(px(32.0))
+                                    .flex_shrink_0()
+                                    .px(px(9.0))
+                                    .rounded(px(7.0))
+                                    .bg(if active { p.bg_selected } else { rgba(0x00000000) })
+                                    .hover(|st| st.bg(if active { p.bg_selected } else { p.bg_hover }))
+                                    .active(|st| st.bg(p.bg_selected))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(7.0))
+                                            .min_w_0()
+                                            .child(sync_status_dot(&account.sync_state, p))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(if active { p.text_primary } else { p.text_secondary })
+                                                    .truncate()
+                                                    .child(account.email.clone()),
+                                            ),
+                                    )
+                                    .when(pinned || account.unread_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .flex_shrink_0()
+                                                .gap(px(5.0))
+                                                .when(pinned, |el| {
+                                                    el.child(lucide_icon(IconName::Pin, 11.0, p.text_secondary))
+                                                })
+                                                .when(account.unread_count > 0, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(p.text_muted)
+                                                            .child(account.unread_count.to_string()),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(index) = this.accounts.iter().position(|account| account.id == filter_id) {
+                                            this.nav = NavSection::Account(index);
+                                            this.page = 0;
+                                            this.reload_messages();
+                                            this.list_scroll.reset_to_top();
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .context_menu(move |menu, _, _| {
+                                        let copy_app = app.clone();
+                                        let pin_app = app.clone();
+                                        let email = email.clone();
+                                        let account_id = account_id.clone();
+                                        menu
+                                            .item(PopupMenuItem::new(s.copy_account_email).on_click(move |_, _, cx| {
+                                                let _ = copy_app.update(cx, |this, cx| {
+                                                    this.copy_account_email(email.clone(), cx);
+                                                });
+                                            }))
+                                            .item(PopupMenuItem::new(pin_label).on_click(move |_, _, cx| {
+                                                let _ = pin_app.update(cx, |this, cx| {
+                                                    this.toggle_sidebar_account_pin(&account_id, cx);
+                                                });
+                                            }))
+                                    })
+                            })),
+                    ),
+            )
+            .child(
+                // Draw over the clipped rows without intercepting clicks or wheel input.
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        if fade_scroll.max_offset().y + fade_scroll.offset().y > px(0.5) {
+                            window.paint_quad(fill(bounds, fade));
+                        }
+                    },
+                )
+                .absolute()
+                .bottom_0()
+                .left_0()
+                .right_0()
+                .h(px(22.0)),
+            )
+    }
+
     fn render_sidebar(&self, p: Palette, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let s = strings(self.settings.locale);
         let (inbox_cnt, unread_cnt, starred_cnt, all_cnt) = self.counts;
@@ -2116,9 +2279,11 @@ impl IMailApp {
             .pb(px(12.0))
             .flex()
             .flex_col()
-            .justify_between()
+            .gap(px(8.0))
             .child(
                 div()
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -2127,6 +2292,7 @@ impl IMailApp {
                         div()
                             .id(SharedString::from(format!("nav-{i}")))
                             .h(px(33.0))
+                            .flex_shrink_0()
                             .px(px(9.0))
                             .rounded(px(7.0))
                             .bg(if active { p.bg_selected } else { rgba(0x00000000) })
@@ -2172,6 +2338,7 @@ impl IMailApp {
                     }))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .mt(px(18.0))
                             .mb(px(4.0))
                             .px(px(9.0))
@@ -2208,6 +2375,7 @@ impl IMailApp {
                         el.child(
                             div()
                                 .id("sidebar-empty-add")
+                                .flex_shrink_0()
                                 .px(px(9.0))
                                 .py(px(7.0))
                                 .rounded(px(7.0))
@@ -2232,68 +2400,13 @@ impl IMailApp {
                                 })),
                         )
                     })
-                    .children(self.accounts.iter().enumerate().map(|(idx, acc)| {
-                        let active = self.nav == NavSection::Account(idx);
-                        let app = cx.weak_entity();
-                        let email = acc.email.clone();
-                        let copy_label = s.copy_account_email;
-                        div()
-                            .id(SharedString::from(format!("acc-nav-{}", acc.id)))
-                            .h(px(32.0))
-                            .px(px(9.0))
-                            .rounded(px(7.0))
-                            .bg(if active { p.bg_selected } else { rgba(0x00000000) })
-                            .hover(|st| st.bg(if active { p.bg_selected } else { p.bg_hover }))
-                            .active(|st| st.bg(p.bg_selected))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .min_w_0()
-                                    .child(sync_status_dot(&acc.sync_state, p))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(if active { p.text_primary } else { p.text_secondary })
-                                            .truncate()
-                                            .child(acc.email.clone()),
-                                    ),
-                            )
-                            .when(acc.unread_count > 0, |el| {
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(p.text_muted)
-                                        .flex_shrink_0()
-                                        .child(acc.unread_count.to_string()),
-                                )
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.nav = NavSection::Account(idx);
-                                this.page = 0;
-                                this.reload_messages();
-                                this.list_scroll.reset_to_top();
-                                cx.notify();
-                            }))
-                            .context_menu(move |menu, _, _| {
-                                let app = app.clone();
-                                let email = email.clone();
-                                menu.item(PopupMenuItem::new(copy_label).on_click(move |_, _, cx| {
-                                    let _ = app.update(cx, |this, cx| {
-                                        this.copy_account_email(email.clone(), cx);
-                                    });
-                                }))
-                            })
-                    })),
+                    .when(!self.accounts.is_empty(), |el| {
+                        el.child(self.render_sidebar_accounts(p, cx))
+                    }),
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap(px(6.0))
@@ -5807,7 +5920,14 @@ impl IMailApp {
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.sync_manager.stop_account_actor(&aid_del);
                                                                 let _ = this.creds.delete(&cred_ref);
-                                                                let _ = this.db.delete_account(&aid_del);
+                                                                if this.db.delete_account(&aid_del).is_ok() {
+                                                                    let pins = &mut this.settings.pinned_sidebar_accounts;
+                                                                    let count = pins.len();
+                                                                    pins.retain(|id| id != &aid_del);
+                                                                    if pins.len() != count {
+                                                                        let _ = this.db.save_settings(&this.settings);
+                                                                    }
+                                                                }
                                                                 this.selected_message_id = None;
                                                                 this.clear_reader_detail();
                                                                 this.reload_all();
