@@ -1,5 +1,6 @@
 use crate::i18n::strings;
 use crate::ui::components::*;
+use crate::ui::UI_FRAME_INTERVAL;
 use crate::ui::desktop_notification::{
     DesktopNotificationCard, DesktopNotificationPayload, NOTIF_CANVAS_H, NOTIF_CANVAS_W,
     NOTIF_SLOT_STRIDE, encode_locale, encode_theme_mode,
@@ -14,11 +15,13 @@ use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{Sizable, Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use mime_reader::{InlineSpan, SafeBlock, TextAlign};
+use mime_reader::{InlineSpan, SafeBlock, SafeDocument, TextAlign};
 use security::{CredentialStore, StoredSecret};
+use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -26,18 +29,31 @@ use storage::{DailyMailCount, MailDatabase};
 use sync_engine::{NewMailNotice, SyncEvent, SyncManager};
 
 const PAGE_SIZE: usize = 50;
-const SIDEBAR_WIDTH: f32 = 184.0;
+const MAIL_ROW_HEIGHT: f32 = 80.0;
+const MAIL_ROW_STRIDE: f32 = MAIL_ROW_HEIGHT + 2.0;
+const SCROLLBAR_HOLD: Duration = Duration::from_millis(650);
+const SCROLLBAR_FADE: Duration = Duration::from_millis(260);
+const SCROLLBAR_FADE_FRAME: Duration = Duration::from_millis(33);
 
-/// Smooth damped scroll physics + auto-fading ultra-thin scrollbar + scroll-to-top button opacity.
+#[derive(Clone, Copy)]
+enum ScrollPane {
+    MailList,
+    Reader,
+    Settings,
+}
+const SIDEBAR_WIDTH: f32 = 184.0;
+const SIDEBAR_TRANSITION: Duration = Duration::from_millis(240);
+
+/// Damped wheel scrolling and a scrollbar that sleeps between movement and fade-out.
 struct SmoothScroll {
     handle: ScrollHandle,
     target_y: f32,
     current_y: f32,
     scrollbar_opacity: f32,
-    top_btn_opacity: f32,
     last_scroll_at: Option<Instant>,
     last_step_at: Option<Instant>,
-    ticker_running: bool,
+    motion_running: bool,
+    fade_running: bool,
 }
 
 impl SmoothScroll {
@@ -47,130 +63,82 @@ impl SmoothScroll {
             target_y: 0.0,
             current_y: 0.0,
             scrollbar_opacity: 0.0,
-            top_btn_opacity: 0.0,
             last_scroll_at: None,
             last_step_at: None,
-            ticker_running: false,
+            motion_running: false,
+            fade_running: false,
         }
     }
 
     fn reset_to_top(&mut self) {
         self.target_y = 0.0;
         self.current_y = 0.0;
-        self.top_btn_opacity = 0.0;
-        self.last_step_at = None;
+        self.last_scroll_at = None;
+        self.scrollbar_opacity = 0.0;
         self.handle.set_offset(point(px(0.0), px(0.0)));
     }
 
-    /// Triggers a smooth damped scroll back to y = 0. Returns true if ticker needs spawning.
-    fn smooth_scroll_to_top(&mut self) -> bool {
-        self.target_y = 0.0;
-        self.last_scroll_at = Some(Instant::now());
-        self.scrollbar_opacity = 1.0;
-        if !self.ticker_running {
-            self.ticker_running = true;
-            self.last_step_at = Some(Instant::now());
-            true
-        } else {
-            false
-        }
-    }
-
     fn max_scroll_y(&self) -> f32 {
-        let m: f32 = self.handle.max_offset().y.into();
-        m.max(0.0)
+        let max: f32 = self.handle.max_offset().y.into();
+        max.max(0.0)
     }
 
     fn viewport_h(&self) -> f32 {
-        let h: f32 = self.handle.bounds().size.height.into();
-        h.max(1.0)
+        let height: f32 = self.handle.bounds().size.height.into();
+        height.max(1.0)
     }
 
-    /// Accumulates a wheel delta into the damped target offset (or applies precision touchpad deltas directly).
-    /// Returns true if a ticker should be spawned.
     fn push_wheel(&mut self, delta_y: f32, precise: bool) -> bool {
         let max_y = self.max_scroll_y();
-        if max_y <= 0.5 {
+        let offset: f32 = self.handle.offset().y.into();
+        self.current_y = offset.clamp(-max_y, 0.0);
+
+        let base = if precise || !self.motion_running {
+            self.current_y
+        } else {
+            self.target_y
+        };
+        let target = (base + delta_y).clamp(-max_y, 0.0);
+        if target == base {
             return false;
         }
-        if !self.ticker_running {
-            let cur: f32 = self.handle.offset().y.into();
-            self.current_y = cur.clamp(-max_y, 0.0);
-            self.target_y = self.current_y;
-        }
-        if precise {
-            // Precision touchpad / trackpad already provides smooth per-frame pixel deltas
-            self.current_y = (self.current_y + delta_y).clamp(-max_y, 0.0);
-            self.target_y = self.current_y;
-            self.handle.set_offset(point(px(0.0), px(self.current_y)));
-        } else {
-            self.target_y = (self.target_y + delta_y).clamp(-max_y, 0.0);
-        }
-        self.last_scroll_at = Some(Instant::now());
-        self.scrollbar_opacity = 1.0;
 
-        if !self.ticker_running {
-            self.ticker_running = true;
-            self.last_step_at = Some(Instant::now());
-            true
-        } else {
-            false
+        self.target_y = target;
+        if precise {
+            self.current_y = target;
+            self.handle.set_offset(point(px(0.0), px(target)));
         }
+        true
     }
 
-    /// Advances frame-rate-independent damped physics, scrollbar fade, and scroll-to-top button fade.
-    fn step(&mut self) -> bool {
-        let dt = self
-            .last_step_at
-            .map(|t| t.elapsed().as_secs_f32())
-            .unwrap_or(1.0 / 60.0)
-            .clamp(0.001, 0.05);
-        self.last_step_at = Some(Instant::now());
-
+    fn step(&mut self, now: Instant) -> bool {
+        let elapsed = self.last_step_at.replace(now).map_or(UI_FRAME_INTERVAL, |last| now - last);
         let max_y = self.max_scroll_y();
         self.target_y = self.target_y.clamp(-max_y, 0.0);
-
-        let diff = self.target_y - self.current_y;
-        if diff.abs() < 0.35 {
+        let delta = self.target_y - self.current_y;
+        if delta.abs() < 0.5 {
             self.current_y = self.target_y;
         } else {
-            let alpha = 1.0 - (-18.0 * dt).exp();
-            self.current_y = (self.current_y + diff * alpha).clamp(-max_y, 0.0);
+            let alpha = 1.0 - (-20.0 * elapsed.as_secs_f32()).exp();
+            self.current_y = (self.current_y + delta * alpha).clamp(-max_y, 0.0);
         }
         self.handle.set_offset(point(px(0.0), px(self.current_y)));
+        self.current_y != self.target_y
+    }
 
-        // Smooth fade-in / fade-out for the scroll-to-top button once scrolled past 140px
-        let want_top_btn = if -self.current_y > 140.0 { 1.0_f32 } else { 0.0_f32 };
-        let btn_diff = want_top_btn - self.top_btn_opacity;
-        if btn_diff.abs() < 0.02 {
-            self.top_btn_opacity = want_top_btn;
-        } else {
-            let btn_alpha = 1.0 - (-16.0 * dt).exp();
-            self.top_btn_opacity += btn_diff * btn_alpha;
-        }
-        let btn_settled = (want_top_btn - self.top_btn_opacity).abs() < 0.02;
-
-        let settled = (self.target_y - self.current_y).abs() < 0.35;
-        if let Some(t0) = self.last_scroll_at {
-            let elapsed = t0.elapsed().as_millis();
-            if elapsed > 650 {
-                let fade = ((elapsed - 650) as f32 / 260.0).clamp(0.0, 1.0);
-                self.scrollbar_opacity = (1.0 - fade).max(0.0);
-            } else {
-                self.scrollbar_opacity = 1.0;
-            }
-        } else {
-            self.scrollbar_opacity = 0.0;
+    fn update_scrollbar(&mut self) -> (bool, Option<Duration>) {
+        let elapsed = self.last_scroll_at.map_or(SCROLLBAR_HOLD + SCROLLBAR_FADE, |last| last.elapsed());
+        let remaining = SCROLLBAR_HOLD.saturating_sub(elapsed);
+        if !remaining.is_zero() {
+            return (false, Some(remaining));
         }
 
-        if settled && btn_settled && self.scrollbar_opacity <= 0.01 {
-            self.scrollbar_opacity = 0.0;
-            self.last_step_at = None;
-            self.ticker_running = false;
-            false
-        } else {
-            true
-        }
+        let progress = (elapsed - SCROLLBAR_HOLD).as_secs_f32() / SCROLLBAR_FADE.as_secs_f32();
+        let opacity = (1.0 - progress).max(0.0);
+        let changed = self.scrollbar_opacity != opacity;
+        self.scrollbar_opacity = opacity;
+        self.fade_running = opacity > 0.0;
+        (changed, self.fade_running.then_some(SCROLLBAR_FADE_FRAME))
     }
 
     /// Renders an ultra-thin (4px), low-opacity overlay scrollbar visible only while scrolling.
@@ -183,7 +151,7 @@ impl SmoothScroll {
         let total_h = vp_h + max_y;
         let track_pad = 6.0_f32;
         let track_h = (vp_h - track_pad * 2.0).max(20.0);
-        let thumb_h = ((vp_h / total_h) * track_h).clamp(26.0, track_h);
+        let thumb_h = ((vp_h / total_h) * track_h).clamp(26.0_f32.min(track_h), track_h);
         let progress = (-self.current_y / max_y).clamp(0.0, 1.0);
         let thumb_top = track_pad + progress * (track_h - thumb_h);
 
@@ -421,10 +389,12 @@ pub struct IMailApp {
     manual_sync: Option<ManualSync>,
     theme_anim_epoch: usize,
     sidebar_anim_epoch: usize,
+    sidebar_anim_started: Option<Instant>,
     locale_anim_epoch: usize,
 
     selected_message_id: Option<String>,
     selected_detail: Option<MessageDetail>,
+    reader_document: OnceCell<SafeDocument>,
     reader_plain_mode: bool,
     reader_block_images: bool,
     remote_image_cache: HashMap<String, RemoteImageState>,
@@ -440,6 +410,7 @@ pub struct IMailApp {
     show_add_dialog: bool,
     daily_mail_counts: HashMap<chrono::NaiveDate, DailyMailCount>,
     heatmap_hovered: Option<chrono::NaiveDate>,
+    pointer_frame_pending: bool,
     new_provider: ProviderKind,
     new_auth_kind: AuthKind,
     email_input: Entity<InputState>,
@@ -767,9 +738,11 @@ impl IMailApp {
             manual_sync: None,
             theme_anim_epoch: 0,
             sidebar_anim_epoch: 0,
+            sidebar_anim_started: None,
             locale_anim_epoch: 0,
             selected_message_id: None,
             selected_detail: None,
+            reader_document: OnceCell::new(),
             reader_plain_mode: false,
             reader_block_images: false,
             remote_image_cache: HashMap::new(),
@@ -782,6 +755,7 @@ impl IMailApp {
             show_add_dialog,
             daily_mail_counts: HashMap::new(),
             heatmap_hovered: None,
+            pointer_frame_pending: false,
             new_provider: default_provider,
             new_auth_kind: init_tpl.auth_kind,
             email_input,
@@ -841,7 +815,7 @@ impl IMailApp {
         self.selected_message_id = Some(msg_id.to_string());
         let _ = self.db.set_read(msg_id, true);
         self.reload_messages();
-        self.selected_detail = self.db.get_message_detail(msg_id).ok().flatten();
+        self.load_reader_detail(msg_id);
         self.reader_doc_epoch = self.reader_doc_epoch.wrapping_add(1);
         self.reader_context_menu = None;
         self.reader_scroll.reset_to_top();
@@ -1009,8 +983,8 @@ impl IMailApp {
                         raw_hwnd,
                         placement,
                     );
-                let _ = handle.update(cx, |card, window, cx| {
-                    card.mark_revealed(initially_topmost, window, cx);
+                let _ = handle.update(cx, |card, _, cx| {
+                    card.mark_revealed(initially_topmost, cx);
                 });
             }
         })
@@ -1185,46 +1159,106 @@ impl IMailApp {
         cx.notify();
     }
 
-    fn spawn_scroll_ticker(&mut self, is_list: bool, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_millis(12)).await;
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        let active = if is_list {
-                            this.list_scroll.step()
-                        } else {
-                            this.reader_scroll.step()
-                        };
-                        cx.notify();
-                        active
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
-                    break;
-                }
-            }
-        })
-        .detach();
+    fn scroll(&mut self, pane: ScrollPane) -> &mut SmoothScroll {
+        match pane {
+            ScrollPane::MailList => &mut self.list_scroll,
+            ScrollPane::Reader => &mut self.reader_scroll,
+            ScrollPane::Settings => &mut self.settings_scroll,
+        }
     }
 
-    fn spawn_settings_scroll_ticker(&mut self, cx: &mut Context<Self>) {
+    fn scroll_wheel(&mut self, pane: ScrollPane, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let delta: f32 = event.delta.pixel_delta(px(36.0)).y.into();
+        if delta.abs() <= 0.01 {
+            return;
+        }
+        cx.stop_propagation();
+
+        let dismissed = match pane {
+            ScrollPane::Reader => self.reader_context_menu.take().is_some(),
+            ScrollPane::Settings => self.heatmap_hovered.take().is_some(),
+            ScrollPane::MailList => false,
+        };
+        let precise = event.delta.precise();
+        if self.scroll(pane).push_wheel(delta, precise) {
+            self.show_scrollbar(pane, cx);
+            if precise {
+                self.request_pointer_frame(cx);
+            } else {
+                self.start_scroll_motion(pane, cx);
+            }
+        }
+        if dismissed {
+            cx.notify();
+        }
+    }
+
+    fn request_pointer_frame(&mut self, cx: &mut Context<Self>) {
+        if self.pointer_frame_pending {
+            return;
+        }
+        self.pointer_frame_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UI_FRAME_INTERVAL).await;
+            let _ = this.update(cx, |this, cx| {
+                this.pointer_frame_pending = false;
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn start_scroll_motion(&mut self, pane: ScrollPane, cx: &mut Context<Self>) {
+        let scroll = self.scroll(pane);
+        if scroll.motion_running {
+            return;
+        }
+        scroll.motion_running = true;
+        scroll.last_step_at = Some(Instant::now());
         cx.spawn(async move |this, cx| {
             loop {
-                cx.background_executor().timer(Duration::from_millis(12)).await;
-                let keep_going = this
-                    .update(cx, |this, cx| {
-                        let active = this.settings_scroll.step();
+                cx.background_executor().timer(UI_FRAME_INTERVAL).await;
+                let active = this.update(cx, |this, cx| {
+                    let scroll = this.scroll(pane);
+                    let previous = scroll.current_y;
+                    scroll.motion_running = scroll.step(Instant::now());
+                    if previous != scroll.current_y {
                         cx.notify();
-                        active
-                    })
-                    .unwrap_or(false);
-                if !keep_going {
+                    }
+                    scroll.motion_running
+                }).unwrap_or(false);
+                if !active {
                     break;
                 }
             }
-        })
-        .detach();
+        }).detach();
+    }
+
+    fn show_scrollbar(&mut self, pane: ScrollPane, cx: &mut Context<Self>) {
+        let scroll = self.scroll(pane);
+        scroll.last_scroll_at = Some(Instant::now());
+        if scroll.scrollbar_opacity != 1.0 {
+            scroll.scrollbar_opacity = 1.0;
+            cx.notify();
+        }
+        if scroll.fade_running {
+            return;
+        }
+        scroll.fade_running = true;
+        cx.spawn(async move |this, cx| {
+            let mut delay = SCROLLBAR_HOLD;
+            loop {
+                cx.background_executor().timer(delay).await;
+                let next = this.update(cx, |this, cx| {
+                    let (changed, next) = this.scroll(pane).update_scrollbar();
+                    if changed {
+                        cx.notify();
+                    }
+                    next
+                }).ok().flatten();
+                let Some(next) = next else { break };
+                delay = next;
+            }
+        }).detach();
     }
 
     fn reload_all(&mut self) {
@@ -1288,42 +1322,59 @@ impl IMailApp {
         self.reader_context_menu = None;
         if self.selected_message_id.as_deref() == Some(msg_id) {
             self.selected_message_id = None;
-            self.selected_detail = None;
+            self.clear_reader_detail();
             return;
         }
         self.selected_message_id = Some(msg_id.to_string());
         let _ = self.db.set_read(msg_id, true);
         self.reload_messages();
-        self.selected_detail = self.db.get_message_detail(msg_id).ok().flatten();
+        self.load_reader_detail(msg_id);
         self.reader_scroll.reset_to_top();
         self.prefetch_reader_images(cx);
+    }
+
+    fn load_reader_detail(&mut self, id: &str) {
+        let detail = self.db.get_message_detail(id).ok().flatten();
+        let previous_html = self.selected_detail.as_ref().and_then(|detail| detail.body_html.as_ref());
+        let next_html = detail.as_ref().and_then(|detail| detail.body_html.as_ref());
+        if previous_html != next_html {
+            self.reader_document.take();
+        }
+        self.selected_detail = detail;
+    }
+
+    fn clear_reader_detail(&mut self) {
+        self.selected_detail = None;
+        self.reader_document.take();
+    }
+
+    fn safe_reader_document(&self) -> Option<&SafeDocument> {
+        let html = self.selected_detail.as_ref()?.body_html.as_deref()?;
+        Some(self.reader_document.get_or_init(|| mime_reader::html_to_safe_document(html)))
     }
 
     fn prefetch_reader_images(&mut self, cx: &mut Context<Self>) {
         if self.reader_block_images {
             return;
         }
-        let Some(html) = self
-            .selected_detail
-            .as_ref()
-            .and_then(|d| d.body_html.as_deref())
-        else {
+        let Some(doc) = self.safe_reader_document() else {
             return;
         };
-        let doc = mime_reader::html_to_safe_document(html);
+        let urls: Vec<_> = doc.blocks.iter().filter_map(|block| match block {
+            SafeBlock::RemoteImage { src, .. } => Some(src.clone()),
+            _ => None,
+        }).collect();
         let cache_dir = self.data_dir.join("img_cache");
         let mut to_fetch = Vec::new();
-        for block in doc.blocks {
-            if let SafeBlock::RemoteImage { src, .. } = block {
-                if self.remote_image_cache.contains_key(&src) {
-                    continue;
-                }
-                if let Some(cached) = sync_engine::image_fetch::cached_path_if_exists(&src, &cache_dir) {
-                    self.remote_image_cache.insert(src, RemoteImageState::Ready(cached));
-                } else if to_fetch.len() < 16 {
-                    self.remote_image_cache.insert(src.clone(), RemoteImageState::Loading);
-                    to_fetch.push(src);
-                }
+        for src in urls {
+            if self.remote_image_cache.contains_key(&src) {
+                continue;
+            }
+            if let Some(cached) = sync_engine::image_fetch::cached_path_if_exists(&src, &cache_dir) {
+                self.remote_image_cache.insert(src, RemoteImageState::Ready(cached));
+            } else if to_fetch.len() < 16 {
+                self.remote_image_cache.insert(src.clone(), RemoteImageState::Loading);
+                to_fetch.push(src);
             }
         }
         for url in to_fetch {
@@ -1737,7 +1788,7 @@ impl IMailApp {
             sync_svg
                 .with_animation(
                     ElementId::Name(format!("sync-loop-{}", self.sync_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(850)).repeat(),
+                    Animation::new(Duration::from_millis(850)).repeat().with_max_fps(24.0),
                     |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
                 )
                 .into_any_element()
@@ -1745,7 +1796,7 @@ impl IMailApp {
             sync_svg
                 .with_animation(
                     ElementId::Name(format!("sync-once-{}", self.sync_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(650)).with_easing(ease_in_out),
+                    Animation::new(Duration::from_millis(650)).with_max_fps(60.0).with_easing(ease_in_out),
                     |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
                 )
                 .into_any_element()
@@ -1758,7 +1809,7 @@ impl IMailApp {
             theme_svg
                 .with_animation(
                     ElementId::Name(format!("theme-rot-{}", self.theme_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(360)).with_easing(ease_out_quint()),
+                    Animation::new(Duration::from_millis(360)).with_max_fps(60.0).with_easing(ease_out_quint()),
                     |svg, delta| {
                         svg.with_transformation(Transformation::rotate(percentage((1.0 - delta) * 0.5)))
                     },
@@ -1773,7 +1824,7 @@ impl IMailApp {
             sidebar_svg
                 .with_animation(
                     ElementId::Name(format!("sb-anim-{}", self.sidebar_anim_epoch).into()),
-                    Animation::new(Duration::from_millis(220)).with_easing(ease_in_out),
+                    Animation::new(Duration::from_millis(220)).with_max_fps(60.0).with_easing(ease_in_out),
                     |svg, delta| svg.with_transformation(Transformation::alpha(0.35 + 0.65 * delta)),
                 )
                 .into_any_element()
@@ -1807,6 +1858,7 @@ impl IMailApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.sidebar_collapsed = !this.sidebar_collapsed;
                         this.sidebar_anim_epoch += 1;
+                        this.sidebar_anim_started = Some(Instant::now());
                         this.settings.sidebar_collapsed = this.sidebar_collapsed;
                         let _ = this.db.save_settings(&this.settings);
                         cx.notify();
@@ -2549,7 +2601,7 @@ impl IMailApp {
         }
     }
 
-    fn render_mail_list(&self, p: Palette, is_dark: bool, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_mail_list(&self, p: Palette, is_dark: bool, compact: bool, viewport_height: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let s = strings(self.settings.locale);
         let total_pages = (self.total_messages + PAGE_SIZE - 1).max(1) / PAGE_SIZE;
         let title = self.current_view_title();
@@ -2563,6 +2615,14 @@ impl IMailApp {
         ];
 
         let list_scrollbar = self.list_scroll.render_thin_scrollbar(is_dark);
+        // Keep the full scroll extent, but build only rows near the viewport.
+        let row_count = self.messages.len();
+        let visible_count = (viewport_height / MAIL_ROW_STRIDE).ceil() as usize + 4;
+        let offset: f32 = self.list_scroll.handle.offset().y.into();
+        let first_row = ((-offset / MAIL_ROW_STRIDE) as usize)
+            .saturating_sub(2)
+            .min(row_count.saturating_sub(visible_count));
+        let last_row = (first_row + visible_count).min(row_count);
 
         div()
             .w(if compact { px(290.0) } else { px(330.0) })
@@ -2681,16 +2741,8 @@ impl IMailApp {
                                     .pb(px(10.0))
                                     .flex()
                                     .flex_col()
-                                    .gap(px(2.0))
-                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                        let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
-                                        if dy.abs() > 0.01 {
-                                            cx.stop_propagation();
-                                            if this.list_scroll.push_wheel(dy, ev.delta.precise()) {
-                                                this.spawn_scroll_ticker(true, cx);
-                                            }
-                                            cx.notify();
-                                        }
+                                    .on_scroll(cx.listener(|this, event, _, cx| {
+                                        this.scroll_wheel(ScrollPane::MailList, event, cx);
                                     }))
                             .when(self.messages.is_empty(), |el| {
                                 el.child(
@@ -2720,7 +2772,9 @@ impl IMailApp {
                                         ),
                                 )
                             })
-                            .children(self.messages.iter().enumerate().map(|(idx, msg)| {
+                            .child(div().flex_shrink_0().h(px(first_row as f32 * MAIL_ROW_STRIDE)))
+                            .children((first_row..last_row).map(|idx| {
+                                let msg = &self.messages[idx];
                                 let selected = self.selected_message_id.as_deref() == Some(msg.id.as_str());
                                 let msg_id = msg.id.clone();
                                 let star_id = msg.id.clone();
@@ -2728,8 +2782,11 @@ impl IMailApp {
                                 let unread = !msg.is_read;
 
                                 div()
-                                    .id(SharedString::from(format!("mail-row-{idx}")))
+                                    .id(SharedString::from(format!("mail-row-{}", msg.id)))
                                     .w_full()
+                                    .h(px(MAIL_ROW_HEIGHT))
+                                    .mb(px(2.0))
+                                    .flex_shrink_0()
                                     .px(px(12.0))
                                     .py(px(10.0))
                                     .rounded(px(8.0))
@@ -2818,7 +2875,7 @@ impl IMailApp {
                                                             })
                                                             .child(
                                                                 div()
-                                                                    .id(SharedString::from(format!("star-row-{idx}")))
+                                                                    .id(SharedString::from(format!("star-row-{}", msg.id)))
                                                                     .p(px(2.0))
                                                                     .rounded(px(4.0))
                                                                     .hover(|st| st.bg(p.bg_hover))
@@ -2832,10 +2889,10 @@ impl IMailApp {
                                                                         let _ = this.db.set_starred(&star_id, !starred);
                                                                         this.reload_messages();
                                                                         if this.selected_message_id.as_deref() == Some(star_id.as_str()) {
-                                                                            this.selected_detail = this.db.get_message_detail(&star_id).ok().flatten();
+                                                                            this.load_reader_detail(&star_id);
                                                                         }
                                                                         cx.notify();
-                                                                    })),
+                                                                    }))
                                                             ),
                                                     ),
                                             )
@@ -2847,13 +2904,13 @@ impl IMailApp {
                                                     .child(msg.snippet.clone()),
                                             ),
                                     )
-                            })),
+                            }))
+                            .child(div().flex_shrink_0().h(px((row_count - last_row) as f32 * MAIL_ROW_STRIDE))),
                             ),
                     )
                     .when_some(list_scrollbar, |el, bar| el.child(bar))
-                    // Smooth fade-in / fade-out scroll-to-top triangle button pinned to bottom-right of inbox list
-                    .when(self.list_scroll.top_btn_opacity > 0.02, |el| {
-                        let btn_op = self.list_scroll.top_btn_opacity;
+                    // Reveal the return-to-top button once the first few rows are off screen.
+                    .when(-self.list_scroll.current_y > 140.0, |el| {
                         el.child(
                             div()
                                 .id("inbox-scroll-top-btn")
@@ -2866,7 +2923,6 @@ impl IMailApp {
                                 .bg(p.bg_surface)
                                 .hover(|st| st.bg(p.bg_hover))
                                 .active(|st| st.bg(p.bg_selected))
-                                .opacity(btn_op)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2882,10 +2938,9 @@ impl IMailApp {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    if this.list_scroll.smooth_scroll_to_top() {
-                                        this.spawn_scroll_ticker(true, cx);
-                                    }
-                                    cx.notify();
+                                    this.list_scroll.target_y = 0.0;
+                                    this.show_scrollbar(ScrollPane::MailList, cx);
+                                    this.start_scroll_motion(ScrollPane::MailList, cx);
                                 })),
                         )
                     }),
@@ -3130,11 +3185,7 @@ impl IMailApp {
         let has_html = detail.body_html.is_some();
         let allow_remote = !self.reader_block_images;
 
-        let safe_doc = detail
-            .body_html
-            .as_deref()
-            .filter(|_| !self.reader_plain_mode)
-            .map(mime_reader::html_to_safe_document);
+        let safe_doc = if self.reader_plain_mode { None } else { self.safe_reader_document() };
 
         let remote_count = safe_doc.as_ref().map(|d| d.remote_image_count).unwrap_or(0);
         let stripped_count = safe_doc.as_ref().map(|d| d.stripped_unsafe_elements).unwrap_or(0);
@@ -3310,7 +3361,7 @@ impl IMailApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = this.db.set_read(&id_read, !is_read);
                                         this.reload_messages();
-                                        this.selected_detail = this.db.get_message_detail(&id_read).ok().flatten();
+                                        this.load_reader_detail(&id_read);
                                         cx.notify();
                                     })),
                             )
@@ -3333,7 +3384,7 @@ impl IMailApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = this.db.set_starred(&id_star, !is_starred);
                                         this.reload_messages();
-                                        this.selected_detail = this.db.get_message_detail(&id_star).ok().flatten();
+                                        this.load_reader_detail(&id_star);
                                         cx.notify();
                                     })),
                             )
@@ -3352,7 +3403,7 @@ impl IMailApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let _ = this.db.set_archived(&id_arch, !is_archived);
                                         this.reload_messages();
-                                        this.selected_detail = this.db.get_message_detail(&id_arch).ok().flatten();
+                                        this.load_reader_detail(&id_arch);
                                         cx.notify();
                                     })),
                             )
@@ -3404,7 +3455,7 @@ impl IMailApp {
                                         this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
                                         this.reader_context_menu = None;
                                         this.selected_message_id = None;
-                                        this.selected_detail = None;
+                                        this.clear_reader_detail();
                                         cx.notify();
                                     })),
                             ),
@@ -3457,18 +3508,8 @@ impl IMailApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(16.0))
-                                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                        let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
-                                        if dy.abs() > 0.01 {
-                                            cx.stop_propagation();
-                                            if this.reader_context_menu.is_some() {
-                                                this.reader_context_menu = None;
-                                            }
-                                            if this.reader_scroll.push_wheel(dy, ev.delta.precise()) {
-                                                this.spawn_scroll_ticker(false, cx);
-                                            }
-                                            cx.notify();
-                                        }
+                                    .on_scroll(cx.listener(|this, event, _, cx| {
+                                        this.scroll_wheel(ScrollPane::Reader, event, cx);
                                     }))
                             .child(
                                 div()
@@ -3542,7 +3583,7 @@ impl IMailApp {
                             )
                             .child(if let Some(doc) = safe_doc {
                                 let render_rich_spans = |id_key: String,
-                                                         spans: Vec<InlineSpan>,
+                                                         spans: &[InlineSpan],
                                                          base_size: f32,
                                                          base_weight: FontWeight,
                                                          default_color: Rgba,
@@ -3550,7 +3591,7 @@ impl IMailApp {
                                                          cx: &mut Context<Self>|
                                  -> AnyElement {
                                     let (full_text, highlights, link_ranges) =
-                                        build_rich_text_runs(&spans, is_dark, p, default_color);
+                                        build_rich_text_runs(spans, is_dark, p, default_color);
                                     if link_ranges.is_empty() {
                                         div()
                                             .cursor_text()
@@ -3615,7 +3656,7 @@ impl IMailApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.0))
-                                    .children(doc.blocks.into_iter().enumerate().map(|(bi, block)| {
+                                    .children(doc.blocks.iter().enumerate().map(|(bi, block)| {
                                         let order = 10 + bi as u64;
                                         match block {
                                             SafeBlock::Heading {
@@ -3626,9 +3667,9 @@ impl IMailApp {
                                             } => {
                                                 let sz = font_size_px
                                                     .map(|fs| (fs * 0.65).clamp(17.0, 26.0))
-                                                    .unwrap_or(if level == 1 {
+                                                    .unwrap_or(if *level == 1 {
                                                         22.0
-                                                    } else if level == 2 {
+                                                    } else if *level == 2 {
                                                         18.0
                                                     } else {
                                                         15.5
@@ -3643,9 +3684,9 @@ impl IMailApp {
                                                     cx,
                                                 );
                                                 let mut wrap = div().pt(px(4.0)).w_full();
-                                                if align == TextAlign::Center {
+                                                if *align == TextAlign::Center {
                                                     wrap = wrap.flex().justify_center();
-                                                } else if align == TextAlign::Right {
+                                                } else if *align == TextAlign::Right {
                                                     wrap = wrap.flex().justify_end();
                                                 }
                                                 wrap.child(el).into_any_element()
@@ -3668,9 +3709,9 @@ impl IMailApp {
                                                     cx,
                                                 );
                                                 let mut wrap = div().w_full();
-                                                if align == TextAlign::Center {
+                                                if *align == TextAlign::Center {
                                                     wrap = wrap.flex().justify_center();
-                                                } else if align == TextAlign::Right {
+                                                } else if *align == TextAlign::Right {
                                                     wrap = wrap.flex().justify_end();
                                                 }
                                                 wrap.child(el).into_any_element()
@@ -3731,7 +3772,7 @@ impl IMailApp {
                                                 .child(
                                                     SelectableText::new(
                                                         SharedString::from(format!("r-{ep}-blk-{bi}")),
-                                                        text,
+                                                        text.clone(),
                                                     )
                                                     .document_order(order)
                                                     .selection_color(sel_color),
@@ -3748,14 +3789,14 @@ impl IMailApp {
                                                 let href_open = href.clone();
                                                 let href_ctx = href.clone();
                                                 let domain_toast = domain.clone();
-                                                let btn_bg = rgb(bg_rgb);
+                                                let btn_bg = rgb(*bg_rgb);
                                                 let btn_fg = text_rgb
                                                     .map(rgb)
-                                                    .unwrap_or_else(|| contrasting_button_text(bg_rgb));
+                                                    .unwrap_or_else(|| contrasting_button_text(*bg_rgb));
                                                 let mut row = div().py(px(4.0)).w_full().flex();
-                                                if align == TextAlign::Center {
+                                                if *align == TextAlign::Center {
                                                     row = row.justify_center();
-                                                } else if align == TextAlign::Right {
+                                                } else if *align == TextAlign::Right {
                                                     row = row.justify_end();
                                                 }
                                                 row.child(
@@ -3771,7 +3812,7 @@ impl IMailApp {
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(btn_fg)
                                                         .cursor_pointer()
-                                                        .child(text)
+                                                        .child(text.clone())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             match platform_windows::open_external_url(&href_open) {
                                                                 Ok(_) => this.show_toast(
@@ -3828,7 +3869,7 @@ impl IMailApp {
                                                         })
                                                         .into_any_element();
                                                 }
-                                                match self.remote_image_cache.get(&src) {
+                                                match self.remote_image_cache.get(src) {
                                                     Some(RemoteImageState::Ready(path)) => div()
                                                         .py(px(4.0))
                                                         .child(
@@ -4270,6 +4311,67 @@ impl IMailApp {
         self.daily_mail_counts.get(&date).map_or(0, |day| day.total)
     }
 
+    fn render_heatmap_grid(
+        &self,
+        start: chrono::NaiveDate,
+        today: chrono::NaiveDate,
+        weeks: usize,
+        heat_color: impl Fn(usize) -> Rgba,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use chrono::Days;
+        const CELL: f32 = 12.0;
+        const STRIDE: f32 = 15.0;
+
+        let origin = Rc::new(Cell::new(point(px(0.0), px(0.0))));
+        let paint_origin = origin.clone();
+        let colors: Vec<_> = (0..weeks * 7)
+            .map_while(|index| {
+                let date = start + Days::new(index as u64);
+                (date <= today).then(|| heat_color(self.mail_count_on(date)))
+            })
+            .collect();
+
+        div()
+            .id("heatmap-grid")
+            .w(px(weeks as f32 * STRIDE - (STRIDE - CELL)))
+            .h(px(7.0 * STRIDE - (STRIDE - CELL)))
+            .child(
+                canvas(
+                    move |bounds, _, _| paint_origin.set(bounds.origin),
+                    move |bounds, _, window, _| {
+                        for (index, color) in colors.into_iter().enumerate() {
+                            let cell_origin = bounds.origin
+                                + point(px((index / 7) as f32 * STRIDE), px((index % 7) as f32 * STRIDE));
+                            window.paint_quad(fill(Bounds::new(cell_origin, size(px(CELL), px(CELL))), color)
+                                .corner_radii(Corners::all(px(2.5))));
+                        }
+                    },
+                )
+                .size_full(),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                let local = event.position - origin.get();
+                let x: f32 = local.x.into();
+                let y: f32 = local.y.into();
+                let index = (x / STRIDE) as u64 * 7 + (y / STRIDE) as u64;
+                let date = start + Days::new(index);
+                let hit = x >= 0.0 && y >= 0.0 && x % STRIDE < CELL && y % STRIDE < CELL && date <= today;
+                let hovered = hit.then_some(date);
+                if this.heatmap_hovered != hovered {
+                    this.heatmap_hovered = hovered;
+                    cx.notify();
+                } else if hovered.is_some() {
+                    this.request_pointer_frame(cx);
+                }
+            }))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !*hovered && this.heatmap_hovered.take().is_some() {
+                    cx.notify();
+                }
+            }))
+    }
+
     fn render_heatmap_tooltip(
         &self,
         date: chrono::NaiveDate,
@@ -4558,15 +4660,8 @@ impl IMailApp {
                             .flex()
                             .flex_col()
                             .items_center()
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                let dy: f32 = ev.delta.pixel_delta(px(36.0)).y.into();
-                                if dy.abs() > 0.01 {
-                                    cx.stop_propagation();
-                                    if this.settings_scroll.push_wheel(dy, ev.delta.precise()) {
-                                        this.spawn_settings_scroll_ticker(cx);
-                                    }
-                                    cx.notify();
-                                }
+                            .on_scroll(cx.listener(|this, event, _, cx| {
+                                this.scroll_wheel(ScrollPane::Settings, event, cx);
                             }))
                             .child(
                                 div()
@@ -4738,45 +4833,9 @@ impl IMailApp {
                                                             })),
                                                     )
                                                     .child(
-                                                        div()
-                                                            .flex()
-                                                            .gap(px(3.0))
-                                                            .children((0..HEATMAP_WEEKS).map(|w| {
-                                                                div()
-                                                                    .flex()
-                                                                    .flex_col()
-                                                                    .gap(px(3.0))
-                                                                    .children((0..7).map(|d| {
-                                                                        let date = start_monday
-                                                                            + ChronoDuration::weeks(w as i64)
-                                                                            + ChronoDuration::days(d as i64);
-                                                                        if date > today {
-                                                                            return div()
-                                                                                .size(px(12.0))
-                                                                                .into_any_element();
-                                                                        }
-                                                                        let color = heat_color(self.mail_count_on(date));
-                                                                        div()
-                                                                            .id(SharedString::from(format!("hm-{w}-{d}")))
-                                                                            .size(px(12.0))
-                                                                            .rounded(px(2.5))
-                                                                            .bg(color)
-                                                                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                                                                if *hovered {
-                                                                                    this.heatmap_hovered = Some(date);
-                                                                                    cx.notify();
-                                                                                } else if this.heatmap_hovered == Some(date) {
-                                                                                    this.heatmap_hovered = None;
-                                                                                    cx.notify();
-                                                                                }
-                                                                            }))
-                                                                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
-                                                                                this.heatmap_hovered = Some(date);
-                                                                                cx.notify();
-                                                                            }))
-                                                                            .into_any_element()
-                                                                    }))
-                                                            })),
+                                                        self.render_heatmap_grid(
+                                                            start_monday, today, HEATMAP_WEEKS, heat_color, cx,
+                                                        ),
                                                     ),
                                             )
                                             // Legend row
@@ -5750,7 +5809,7 @@ impl IMailApp {
                                                                 let _ = this.creds.delete(&cred_ref);
                                                                 let _ = this.db.delete_account(&aid_del);
                                                                 this.selected_message_id = None;
-                                                                this.selected_detail = None;
+                                                                this.clear_reader_detail();
                                                                 this.reload_all();
                                                                 this.show_toast(true, "已移除账号与本地凭据", cx);
                                                                 cx.notify();
@@ -6047,7 +6106,7 @@ impl IMailApp {
                                                 TextSelection::clear(window, cx);
                                                 let _ = this.db.clear_mail_cache();
                                                 this.selected_message_id = None;
-                                                this.selected_detail = None;
+                                                this.clear_reader_detail();
                                                 this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
                                                 this.reader_context_menu = None;
                                                 this.page = 0;
@@ -6079,7 +6138,7 @@ impl IMailApp {
                                                 this.sidebar_collapsed = this.settings.sidebar_collapsed;
                                                 sync_component_theme(this.settings.theme, window, cx);
                                                 this.selected_message_id = None;
-                                                this.selected_detail = None;
+                                                this.clear_reader_detail();
                                                 this.reader_doc_epoch = this.reader_doc_epoch.wrapping_add(1);
                                                 this.reader_context_menu = None;
                                                 this.page = 0;
@@ -7165,56 +7224,25 @@ impl Render for IMailApp {
             self.heatmap_hovered = None;
         }
 
-        // Smooth GPU Cross-Fade + Slide (叠化 + 位移) transition for the sidebar!
-        // IMPORTANT: Outer clip container animates ONLY width (0..SIDEBAR_WIDTH) & opacity (never negative ml!),
-        // while the INNER div slides cleanly inside `overflow_hidden` — zero left overflow on the mail list!
-        let sidebar_inner = self.render_sidebar(p, cx);
-        let animated_sidebar: AnyElement = if self.sidebar_anim_epoch == 0 {
-            if collapsed {
-                div().w(px(0.0)).h_full().overflow_hidden().into_any_element()
-            } else {
-                div()
-                    .w(px(SIDEBAR_WIDTH))
-                    .h_full()
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .child(sidebar_inner)
-                    .into_any_element()
-            }
-        } else {
-            let anim_id = ElementId::Name(
-                format!("sb-slide-{}-{}", collapsed as u8, self.sidebar_anim_epoch).into(),
-            );
-            let inner_slide_id = ElementId::Name(
-                format!("sb-inner-{}-{}", collapsed as u8, self.sidebar_anim_epoch).into(),
-            );
-            let sliding_child = div()
-                .w(px(SIDEBAR_WIDTH))
-                .h_full()
-                .child(sidebar_inner)
+        let sidebar_visible = self.sidebar_anim_started
+            .is_some_and(|started| started.elapsed() < SIDEBAR_TRANSITION);
+        let sidebar = div().h_full().flex_shrink_0().overflow_hidden()
+            .when(!collapsed || sidebar_visible, |el| el.child(self.render_sidebar(p, cx)));
+        let animated_sidebar = if sidebar_visible {
+            sidebar
                 .with_animation(
-                    inner_slide_id,
-                    Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
-                    move |el, delta| {
-                        let t = if collapsed { 1.0 - delta } else { delta };
-                        el.ml(px(-20.0 * (1.0 - t))).opacity(t)
-                    },
-                );
-
-            div()
-                .h_full()
-                .flex_shrink_0()
-                .overflow_hidden()
-                .child(sliding_child)
-                .with_animation(
-                    anim_id,
-                    Animation::new(Duration::from_millis(240)).with_easing(ease_out_quint()),
-                    move |el, delta| {
-                        let t = if collapsed { 1.0 - delta } else { delta };
-                        el.w(px(SIDEBAR_WIDTH * t))
+                    ElementId::Name(format!("sb-slide-{}", self.sidebar_anim_epoch).into()),
+                    Animation::new(SIDEBAR_TRANSITION)
+                        .with_max_fps(60.0)
+                        .with_easing(ease_out_quint()),
+                    move |el, progress| {
+                        let visible = if collapsed { 1.0 - progress } else { progress };
+                        el.w(px(SIDEBAR_WIDTH * visible)).opacity(visible)
                     },
                 )
                 .into_any_element()
+        } else {
+            sidebar.w(px(if collapsed { 0.0 } else { SIDEBAR_WIDTH })).into_any_element()
         };
 
         div()
@@ -7265,7 +7293,7 @@ impl Render for IMailApp {
                             .pl(if collapsed { px(8.0) } else { px(0.0) })
                             .gap(px(8.0))
                             .flex()
-                            .child(self.render_mail_list(p, is_dark, compact, cx))
+                            .child(self.render_mail_list(p, is_dark, compact, window.viewport_size().height.into(), cx))
                             .child(self.render_reader(p, is_dark, cx))
                             .into_any_element()
                     }),

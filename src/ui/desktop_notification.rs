@@ -1,3 +1,4 @@
+use crate::ui::UI_FRAME_INTERVAL;
 use crate::ui::components::provider_avatar;
 use crate::ui::shell::IMailApp;
 use crate::ui::theme::{Palette, lucide_icon};
@@ -185,7 +186,7 @@ fn clamp_chars(s: &str, max_chars: usize) -> String {
     }
 }
 
-/// GPU-accelerated (DirectX 11 + DirectComposition), uncapped-FPS desktop notification card
+/// GPU-accelerated (DirectX 11 + DirectComposition) desktop notification card
 /// anchored in the bottom-right corner of the primary work area.
 pub struct DesktopNotificationCard {
     slot: usize,
@@ -200,6 +201,7 @@ pub struct DesktopNotificationCard {
     hold_timer_epoch: u64,
     hovered: bool,
     closed: bool,
+    frame_pending: bool,
 }
 
 impl DesktopNotificationCard {
@@ -213,7 +215,7 @@ impl DesktopNotificationCard {
         main_app: WeakEntity<IMailApp>,
         main_hwnd: Option<isize>,
         self_hwnd: Option<isize>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let is_topmost = Arc::new(AtomicBool::new(true));
@@ -241,9 +243,6 @@ impl DesktopNotificationCard {
             .detach();
         }
 
-        // Kick off uncapped compositor-clock GPU animation immediately (safe outside render)
-        Self::schedule_next_frame(window, cx);
-
         Self {
             slot,
             card_id,
@@ -259,6 +258,7 @@ impl DesktopNotificationCard {
             hold_timer_epoch: 0,
             hovered: false,
             closed: false,
+            frame_pending: false,
         }
     }
 
@@ -288,23 +288,32 @@ impl DesktopNotificationCard {
 
     /// Updates the initial topmost state and restarts the enter clock right after
     /// the HWND has been safely configured and revealed outside `App::open_window`.
-    pub fn mark_revealed(&mut self, initially_topmost: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn mark_revealed(&mut self, initially_topmost: bool, cx: &mut Context<Self>) {
         self.is_topmost.store(initially_topmost, Ordering::Relaxed);
         self.hold_timer_epoch = self.hold_timer_epoch.wrapping_add(1);
         self.phase = AnimPhase::Entering {
             started_at: Instant::now(),
         };
-        Self::schedule_next_frame(window, cx);
         cx.notify();
     }
 
-    #[inline]
-    fn schedule_next_frame(window: &Window, cx: &Context<Self>) {
-        let entity_id = cx.entity_id();
-        window.on_next_frame(move |_, cx| cx.notify(entity_id));
+    fn schedule_next_frame(&mut self, cx: &mut Context<Self>) {
+        if self.frame_pending {
+            return;
+        }
+        self.frame_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(UI_FRAME_INTERVAL).await;
+            let _ = this.update(cx, |this, cx| {
+                this.frame_pending = false;
+                if matches!(this.phase, AnimPhase::Entering { .. } | AnimPhase::Exiting { .. }) {
+                    cx.notify();
+                }
+            });
+        }).detach();
     }
 
-    fn begin_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn begin_exit(&mut self, cx: &mut Context<Self>) {
         if matches!(self.phase, AnimPhase::Exiting { .. } | AnimPhase::Done) {
             return;
         }
@@ -316,7 +325,6 @@ impl DesktopNotificationCard {
             start_dx: dx,
             start_dy: dy,
         };
-        Self::schedule_next_frame(window, cx);
         cx.notify();
     }
 
@@ -404,9 +412,8 @@ impl Render for DesktopNotificationCard {
             return div().size_full().into_any_element();
         }
 
-        // Uncapped native-monitor-refresh GPU animation synced directly to DWM compositor clock
         if keep_animating {
-            Self::schedule_next_frame(window, cx);
+            self.schedule_next_frame(cx);
         }
 
         // Lock-free theme & locale sync (never borrows IMailApp during render/open_window)
@@ -561,7 +568,7 @@ impl Render for DesktopNotificationCard {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_click(cx.listener(|this, _, _, cx| {
                 let msg_id = this.payload.msg_id.clone();
                 if let Some(h) = this.main_hwnd {
                     platform_windows::show_window_by_hwnd(h);
@@ -571,7 +578,7 @@ impl Render for DesktopNotificationCard {
                         app.open_message_from_notification(&id, cx);
                     });
                 }
-                this.begin_exit(window, cx);
+                this.begin_exit(cx);
             }))
             // Main body (clean planar card without progress bar)
             .child(
@@ -658,9 +665,9 @@ impl Render for DesktopNotificationCard {
                                                         },
                                                     )
                                                     .on_click(cx.listener(
-                                                        |this, _, window, cx| {
+                                                        |this, _, _, cx| {
                                                             cx.stop_propagation();
-                                                            this.begin_exit(window, cx);
+                                                            this.begin_exit(cx);
                                                         },
                                                     )),
                                             ),
