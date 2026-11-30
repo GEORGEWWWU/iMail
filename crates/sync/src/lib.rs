@@ -378,7 +378,11 @@ fn format_uid_set(uids: &[u32]) -> String {
 // QQ adds a trailing space to UID-only FETCH replies. SEARCH avoids that reply
 // format and transfers only identifiers. Read the command's tagged result as well
 // because async-imap's uid_search treats tagged NO/BAD as an empty result.
-async fn search_uids<T>(session: &mut async_imap::Session<T>, query: &str) -> Result<BTreeSet<u32>>
+async fn search_uids<T>(
+    session: &mut async_imap::Session<T>,
+    query: &str,
+    provider: ProviderKind,
+) -> Result<BTreeSet<u32>>
 where
     T: AsyncRead + AsyncWrite + Unpin + std::fmt::Debug + Send,
 {
@@ -401,7 +405,10 @@ where
                     status,
                     ..
                 } if response_tag == &tag => {
-                    if *status == Status::Ok && got_search_response {
+                    // iCloud can omit the untagged SEARCH reply when no UIDs match.
+                    if *status == Status::Ok
+                        && (got_search_response || provider == ProviderKind::ICloud)
+                    {
                         return Ok(uids);
                     }
                     bail!("UID SEARCH returned no usable search result ({status:?})");
@@ -453,7 +460,7 @@ where
     let mut uids = if mb.last_uid == u32::MAX {
         BTreeSet::new()
     } else {
-        search_uids(session, &query).await?
+        search_uids(session, &query, account.provider).await?
     };
     uids.retain(|uid| *uid > mb.last_uid);
     if !had_prior_sync {
@@ -571,6 +578,7 @@ where
                     "UID {}",
                     format_uid_set(&missing.iter().copied().collect::<Vec<_>>(),)
                 ),
+                account.provider,
             )
             .await?;
             if !remaining.is_disjoint(&missing) {
@@ -1255,6 +1263,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn icloud_uid_search_accepts_tagged_ok_without_search_data() {
+        let (mut session, mut server) = mock_session().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                async {
+                    let uids = search_uids(&mut session, "UID 160:*", ProviderKind::ICloud)
+                        .await
+                        .unwrap();
+                    assert!(uids.is_empty());
+                    let uids = search_uids(&mut session, "UID 159:159", ProviderKind::ICloud)
+                        .await
+                        .unwrap();
+                    assert_eq!(uids, BTreeSet::from([159]));
+                    assert!(
+                        search_uids(&mut session, "UID 160:*", ProviderKind::ICloud)
+                            .await
+                            .is_err()
+                    );
+                    assert!(
+                        search_uids(&mut session, "UID 160:*", ProviderKind::QqMail)
+                            .await
+                            .is_err()
+                    );
+                },
+                async {
+                    for (command, data, status) in [
+                        ("UID 160:*", "", "OK"),
+                        ("UID 159:159", "* SEARCH 159\r\n", "OK"),
+                        ("UID 160:*", "", "NO"),
+                        ("UID 160:*", "", "OK"),
+                    ] {
+                        let tag = mock_command(&mut server, &format!("UID SEARCH {command}")).await;
+                        server
+                            .write_all(format!("{data}{tag} {status} SEARCH completed\r\n").as_bytes())
+                            .await
+                            .unwrap();
+                    }
+                },
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn idle_wakes_and_downloads_new_uid_even_when_uidnext_is_stale() {
         let (mut session, mut server) = mock_session().await;
         let db = MailDatabase::open(":memory:").unwrap();
@@ -1332,7 +1385,11 @@ mod tests {
         let (mut session, mut server) = mock_session().await;
         tokio::join!(
             async {
-                assert!(search_uids(&mut session, "UID 41:*").await.is_err());
+                assert!(
+                    search_uids(&mut session, "UID 41:*", ProviderKind::QqMail)
+                        .await
+                        .is_err()
+                );
             },
             async {
                 let tag = mock_command(&mut server, "UID SEARCH UID 41:*").await;
