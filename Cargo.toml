@@ -50,6 +50,7 @@ sync_engine = { path = "crates/sync", package = "sync" }
 platform_windows = { path = "crates/platform_windows" }
 
 gpui-kit = { version = "0.11.0", default-features = false, features = ["component", "assets"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 raw-window-handle = "0.6"
 anyhow.workspace = true
 chrono.workspace = true

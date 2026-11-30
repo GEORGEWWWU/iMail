@@ -5,6 +5,7 @@ use crate::ui::desktop_notification::{
     DesktopNotificationCard, DesktopNotificationPayload, NOTIF_CANVAS_H, NOTIF_CANVAS_W,
     NOTIF_SLOT_STRIDE, encode_locale, encode_theme_mode,
 };
+use crate::ui::email_layout;
 use crate::ui::theme::{Palette, lucide_icon};
 #[cfg(windows)]
 use crate::ui::update_window::UpdateWindow;
@@ -18,7 +19,7 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable, Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use mime_reader::{InlineSpan, SafeBlock, SafeDocument, TextAlign};
+use mime_reader::{EmailLength, InlineSpan, SafeBlock, SafeDocument, TextAlign};
 use security::{CredentialStore, StoredSecret};
 use std::cell::{Cell, OnceCell};
 use std::collections::{HashMap, HashSet};
@@ -46,6 +47,11 @@ enum ScrollPane {
 }
 const SIDEBAR_WIDTH: f32 = 184.0;
 const SIDEBAR_TRANSITION: Duration = Duration::from_millis(240);
+const READER_PADDING_X: f32 = 28.0;
+
+fn mail_list_width(compact: bool) -> f32 {
+    if compact { 290.0 } else { 330.0 }
+}
 
 /// Damped wheel scrolling and a scrollbar that sleeps between movement and fade-out.
 struct SmoothScroll {
@@ -350,8 +356,17 @@ struct ManualSync {
 #[derive(Clone, Debug)]
 enum RemoteImageState {
     Loading,
-    Ready(PathBuf),
+    Ready(PathBuf, (u32, u32)),
     Failed,
+}
+
+impl RemoteImageState {
+    fn from_cached_path(path: PathBuf) -> Self {
+        match image::ImageReader::open(&path).ok().and_then(|reader| reader.into_dimensions().ok()) {
+            Some(dimensions) => Self::Ready(path, dimensions),
+            None => Self::Failed,
+        }
+    }
 }
 
 pub struct IMailApp {
@@ -636,8 +651,7 @@ impl IMailApp {
                         if let Some(h) = this.hwnd {
                             platform_windows::show_window_by_hwnd(h);
                         }
-                        this.open_message_by_id(&msg_id);
-                        cx.notify();
+                        this.open_message_from_notification(&msg_id, cx);
                     });
                 }
             }
@@ -794,6 +808,7 @@ impl IMailApp {
         // If launched directly from a Windows Notification Center Toast click, open that exact email!
         if let Some(ref msg_id) = initial_open_msg {
             app.open_message_by_id(msg_id);
+            app.prefetch_reader_images(cx);
         }
 
         // Automatically pull all enabled accounts on every startup!
@@ -982,6 +997,7 @@ impl IMailApp {
 
     pub(crate) fn open_message_from_notification(&mut self, msg_id: &str, cx: &mut Context<Self>) {
         self.open_message_by_id(msg_id);
+        self.prefetch_reader_images(cx);
         cx.notify();
     }
 
@@ -1519,19 +1535,21 @@ impl IMailApp {
         let Some(doc) = self.safe_reader_document() else {
             return;
         };
-        let urls: Vec<_> = doc.blocks.iter().filter_map(|block| match block {
+        let urls: Vec<_> = mime_reader::walk_safe_blocks(&doc.blocks).filter_map(|block| match block {
             SafeBlock::RemoteImage { src, .. } => Some(src.clone()),
             _ => None,
         }).collect();
         let cache_dir = self.data_dir.join("img_cache");
+        let capacity = 16usize.saturating_sub(self.remote_image_cache.values()
+            .filter(|state| matches!(state, RemoteImageState::Loading)).count());
         let mut to_fetch = Vec::new();
         for src in urls {
             if self.remote_image_cache.contains_key(&src) {
                 continue;
             }
             if let Some(cached) = sync_engine::image_fetch::cached_path_if_exists(&src, &cache_dir) {
-                self.remote_image_cache.insert(src, RemoteImageState::Ready(cached));
-            } else if to_fetch.len() < 16 {
+                self.remote_image_cache.insert(src, RemoteImageState::from_cached_path(cached));
+            } else if to_fetch.len() < capacity {
                 self.remote_image_cache.insert(src.clone(), RemoteImageState::Loading);
                 to_fetch.push(src);
             }
@@ -1548,13 +1566,14 @@ impl IMailApp {
                     match res {
                         Ok(Ok(path)) => {
                             this.remote_image_cache
-                                .insert(url_key, RemoteImageState::Ready(path));
+                                .insert(url_key, RemoteImageState::from_cached_path(path));
                         }
                         _ => {
                             this.remote_image_cache
                                 .insert(url_key, RemoteImageState::Failed);
                         }
                     }
+                    this.prefetch_reader_images(cx);
                     cx.notify();
                 });
             })
@@ -2902,7 +2921,7 @@ impl IMailApp {
         let last_row = (first_row + visible_count).min(row_count);
 
         div()
-            .w(if compact { px(290.0) } else { px(330.0) })
+            .w(px(mail_list_width(compact)))
             .h_full()
             .flex_shrink_0()
             .bg(p.bg_list)
@@ -3417,7 +3436,7 @@ impl IMailApp {
             )
     }
 
-    fn render_reader(&self, p: Palette, is_dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_reader(&self, p: Palette, is_dark: bool, body_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         if self.accounts.is_empty() {
             return self.render_empty_onboarding(p, cx).into_any_element();
         }
@@ -3487,6 +3506,7 @@ impl IMailApp {
             .h_full()
             .bg(p.bg_surface)
             .rounded(px(12.0))
+            .overflow_hidden()
             .flex()
             .flex_col()
             .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
@@ -3779,7 +3799,7 @@ impl IMailApp {
                                 div()
                                     .w_full()
                                     .min_h_full()
-                                    .px(px(28.0))
+                                    .px(px(READER_PADDING_X))
                                     .pt(px(12.0))
                                     .pb(px(28.0))
                                     .flex()
@@ -3871,6 +3891,9 @@ impl IMailApp {
                                         build_rich_text_runs(spans, is_dark, p, default_color);
                                     if link_ranges.is_empty() {
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
                                             .cursor_text()
                                             .text_size(px(base_size))
                                             .line_height(px((base_size * 1.58).max(20.0)))
@@ -3904,6 +3927,9 @@ impl IMailApp {
                                             }
                                         });
                                         div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .whitespace_normal()
                                             .text_size(px(base_size))
                                             .line_height(px((base_size * 1.58).max(20.0)))
                                             .font_weight(base_weight)
@@ -3929,11 +3955,7 @@ impl IMailApp {
                                     }
                                 };
 
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
-                                    .children(doc.blocks.iter().enumerate().map(|(bi, block)| {
+                                email_layout::render_document(&doc.blocks, body_width, p, |bi, block, available| {
                                         let order = 10 + bi as u64;
                                         match block {
                                             SafeBlock::Heading {
@@ -3943,7 +3965,7 @@ impl IMailApp {
                                                 align,
                                             } => {
                                                 let sz = font_size_px
-                                                    .map(|fs| (fs * 0.65).clamp(17.0, 26.0))
+                                                    .map(|fs| fs.clamp(17.0, 26.0))
                                                     .unwrap_or(if *level == 1 {
                                                         22.0
                                                     } else if *level == 2 {
@@ -3962,9 +3984,9 @@ impl IMailApp {
                                                 );
                                                 let mut wrap = div().pt(px(4.0)).w_full();
                                                 if *align == TextAlign::Center {
-                                                    wrap = wrap.flex().justify_center();
+                                                    wrap = wrap.text_center();
                                                 } else if *align == TextAlign::Right {
-                                                    wrap = wrap.flex().justify_end();
+                                                    wrap = wrap.text_right();
                                                 }
                                                 wrap.child(el).into_any_element()
                                             }
@@ -3987,9 +4009,9 @@ impl IMailApp {
                                                 );
                                                 let mut wrap = div().w_full();
                                                 if *align == TextAlign::Center {
-                                                    wrap = wrap.flex().justify_center();
+                                                    wrap = wrap.text_center();
                                                 } else if *align == TextAlign::Right {
-                                                    wrap = wrap.flex().justify_end();
+                                                    wrap = wrap.text_right();
                                                 }
                                                 wrap.child(el).into_any_element()
                                             }
@@ -4130,64 +4152,84 @@ impl IMailApp {
                                                 .w_full()
                                                 .bg(p.bg_field)
                                                 .into_any_element(),
-                                            SafeBlock::RemoteImage { src, alt, domain } => {
-                                                if !allow_remote {
-                                                    return div()
-                                                        .px(px(10.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(p.bg_subtle)
-                                                        .text_size(px(11.5))
-                                                        .text_color(p.text_muted)
-                                                        .child(if zh {
-                                                            format!("已隐藏图片（{domain}）· 点击左上角护盾图标显示")
-                                                        } else {
-                                                            format!("Image hidden ({domain}) · Click shield icon to show")
-                                                        })
-                                                        .into_any_element();
-                                                }
-                                                match self.remote_image_cache.get(src) {
-                                                    Some(RemoteImageState::Ready(path)) => div()
-                                                        .py(px(4.0))
-                                                        .child(
-                                                            img(path.clone())
-                                                                .max_w_full()
-                                                                .max_h(px(460.0))
-                                                                .rounded(px(8.0))
-                                                                .object_fit(ObjectFit::ScaleDown),
-                                                        )
-                                                        .into_any_element(),
-                                                    Some(RemoteImageState::Loading) | None => div()
-                                                        .px(px(10.0))
-                                                        .py(px(6.0))
-                                                        .rounded(px(6.0))
-                                                        .bg(p.bg_subtle)
-                                                        .text_size(px(11.5))
-                                                        .text_color(p.text_muted)
-                                                        .child(if zh { "加载图片中…" } else { "Loading image…" })
-                                                        .into_any_element(),
-                                                    Some(RemoteImageState::Failed) => {
-                                                        // Quietly collapse 1x1 tracking pixels / empty-alt broken images
-                                                        if alt.trim().is_empty() || alt == "Remote Image" {
+                                            SafeBlock::RemoteImage {
+                                                src, alt, domain, href, width, height, max_width, align, radius, margin_y,
+                                            } => {
+                                                let state = self.remote_image_cache.get(src);
+                                                let compact = [width, height].iter().any(|value| {
+                                                    matches!(value, Some(EmailLength::Pixels(size)) if *size <= 48.0)
+                                                });
+                                                let align_image = div().w_full().flex().min_w_0()
+                                                    .mt(px(margin_y[0])).mb(px(margin_y[1]))
+                                                    .when(*align == TextAlign::Center, |el| el.justify_center())
+                                                    .when(*align == TextAlign::Right, |el| el.justify_end());
+
+                                                if let Some(RemoteImageState::Ready(path, intrinsic)) = state {
+                                                    if allow_remote {
+                                                        if intrinsic.0 <= 2 && intrinsic.1 <= 2 {
                                                             return div().into_any_element();
                                                         }
-                                                        let src_open = src.clone();
-                                                        div()
-                                                            .id(SharedString::from(format!("img-fallback-{bi}")))
-                                                            .py(px(2.0))
-                                                            .text_size(px(12.0))
-                                                            .text_color(p.text_muted)
-                                                            .cursor_pointer()
-                                                            .child(format!("[{alt}] ↗"))
-                                                            .on_click(cx.listener(move |_, _, _, _| {
-                                                                let _ = platform_windows::open_external_url(&src_open);
-                                                            }))
-                                                            .into_any_element()
+                                                        let (w, h) = email_layout::image_size(
+                                                            *width, *height, *max_width, *intrinsic, available,
+                                                        );
+                                                        let picture = img(path.clone())
+                                                            .w(px(w))
+                                                            .h(px(h))
+                                                            .max_w_full()
+                                                            .rounded(px(*radius))
+                                                            .object_fit(ObjectFit::Fill);
+                                                        return if let Some(href) = href {
+                                                            let target = href.clone();
+                                                            align_image.child(
+                                                                div().id(SharedString::from(format!("r-{ep}-img-{bi}")))
+                                                                    .w(px(w)).max_w_full().cursor_pointer()
+                                                                    .child(picture)
+                                                                    .on_click(move |_, _, _| {
+                                                                        let _ = platform_windows::open_external_url(&target);
+                                                                    }),
+                                                            ).into_any_element()
+                                                        } else {
+                                                            align_image.child(picture).into_any_element()
+                                                        };
                                                     }
                                                 }
+                                                if compact {
+                                                    let (w, h) = email_layout::image_size(
+                                                        *width, *height, *max_width, (24, 24), available,
+                                                    );
+                                                    return align_image.child(div().w(px(w)).h(px(h)).max_w_full())
+                                                        .into_any_element();
+                                                }
+
+                                                let label = if !allow_remote {
+                                                    if zh { format!("已隐藏图片（{domain}）") }
+                                                    else { format!("Image hidden ({domain})") }
+                                                } else if matches!(state, Some(RemoteImageState::Failed)) {
+                                                    if alt.trim().is_empty() || alt == "Remote Image" {
+                                                        return div().into_any_element();
+                                                    }
+                                                    let target = href.as_ref().unwrap_or(src).clone();
+                                                    return div()
+                                                        .id(SharedString::from(format!("r-{ep}-img-fallback-{bi}")))
+                                                        .py(px(2.0)).text_size(px(12.0)).text_color(p.text_muted)
+                                                        .cursor_pointer()
+                                                        .child(format!("[{alt}] ↗"))
+                                                        .on_click(move |_, _, _| {
+                                                            let _ = platform_windows::open_external_url(&target);
+                                                        })
+                                                        .into_any_element();
+                                                } else if zh {
+                                                    "加载图片中…".to_owned()
+                                                } else {
+                                                    "Loading image…".to_owned()
+                                                };
+                                                align_image.child(div().px(px(8.0)).py(px(4.0)).rounded(px(6.0))
+                                                    .bg(p.bg_subtle).text_size(px(11.5)).text_color(p.text_secondary)
+                                                    .min_w_0().max_w_full().child(label)).into_any_element()
                                             }
+                                            SafeBlock::Layout { .. } => unreachable!("document renderer handles layout"),
                                         }
-                                    }))
+                                    })
                                     .into_any_element()
                             } else {
                                 div()
@@ -7505,6 +7547,11 @@ impl Render for IMailApp {
         let vp_width: f32 = window.viewport_size().width.into();
         let compact = vp_width < 1080.0;
         let collapsed = self.sidebar_collapsed;
+        let reader_body_width = (vp_width
+            - if collapsed { 8.0 } else { SIDEBAR_WIDTH }
+            - mail_list_width(compact)
+            - 16.0
+            - READER_PADDING_X * 2.0).max(0.0);
         if self.nav != NavSection::Settings
             || self.show_accounts_dialog
             || self.show_add_dialog
@@ -7583,7 +7630,7 @@ impl Render for IMailApp {
                             .gap(px(8.0))
                             .flex()
                             .child(self.render_mail_list(p, is_dark, compact, window.viewport_size().height.into(), cx))
-                            .child(self.render_reader(p, is_dark, cx))
+                            .child(self.render_reader(p, is_dark, reader_body_width, cx))
                             .into_any_element()
                     }),
             )

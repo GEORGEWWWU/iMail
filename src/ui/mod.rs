@@ -1,5 +1,6 @@
 pub mod components;
 pub mod desktop_notification;
+mod email_layout;
 pub mod shell;
 pub mod theme;
 #[cfg(windows)]

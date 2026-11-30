@@ -3453,6 +3453,7 @@ dependencies = [
  "chrono",
  "domain",
  "gpui-kit",
+ "image",
  "mime_reader",
  "platform_windows",
  "providers",

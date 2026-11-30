@@ -15,6 +15,35 @@ pub enum TextAlign {
     Right,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum EmailLength {
+    Pixels(f32),
+    Fraction(f32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmailLayoutKind {
+    Table,
+    Row,
+    Cell,
+    Section,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EmailLayout {
+    pub kind: EmailLayoutKind,
+    pub width: Option<EmailLength>,
+    pub max_width: Option<EmailLength>,
+    pub height_px: Option<f32>,
+    /// Top, right, bottom, left.
+    pub padding: [f32; 4],
+    pub align: TextAlign,
+    pub border: Option<u32>,
+    pub border_top: Option<u32>,
+    pub border_bottom: Option<u32>,
+    pub radius: f32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InlineSpan {
     pub text: String,
@@ -77,7 +106,32 @@ pub enum SafeBlock {
         src: String,
         alt: String,
         domain: String,
+        href: Option<String>,
+        width: Option<EmailLength>,
+        height: Option<EmailLength>,
+        max_width: Option<EmailLength>,
+        align: TextAlign,
+        radius: f32,
+        margin_y: [f32; 2],
     },
+    Layout {
+        style: EmailLayout,
+        blocks: Vec<SafeBlock>,
+    },
+}
+
+pub fn walk_safe_blocks(blocks: &[SafeBlock]) -> impl Iterator<Item = &SafeBlock> {
+    fn visit<'a>(blocks: &'a [SafeBlock], out: &mut Vec<&'a SafeBlock>) {
+        for block in blocks {
+            match block {
+                SafeBlock::Layout { blocks, .. } => visit(blocks, out),
+                _ => out.push(block),
+            }
+        }
+    }
+    let mut out = Vec::new();
+    visit(blocks, &mut out);
+    out.into_iter()
 }
 
 #[derive(Debug, Clone)]
@@ -246,6 +300,7 @@ struct StyleFrame {
     href: Option<String>,
     hidden: bool,
     block_kind: Option<BlockKind>,
+    layout: Option<(usize, EmailLayout)>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -291,6 +346,9 @@ fn compute_active_style(stack: &[StyleFrame]) -> ActiveStyle {
         if let Some(fs) = f.font_size_px {
             s.font_size_px = Some(fs);
         }
+        if f.tag == "table" && s.align == TextAlign::Center {
+            s.align = TextAlign::Left;
+        }
         if let Some(a) = f.align {
             s.align = a;
         }
@@ -305,6 +363,25 @@ fn compute_active_style(stack: &[StyleFrame]) -> ActiveStyle {
         }
     }
     s
+}
+
+fn close_style_frames(stack: &mut Vec<StyleFrame>, at: usize, blocks: &mut Vec<SafeBlock>) {
+    while stack.len() > at {
+        if let Some((start, style)) = stack.pop().and_then(|frame| frame.layout) {
+            let children = blocks.split_off(start);
+            if !children.is_empty()
+                || (style.kind == EmailLayoutKind::Cell
+                    && (style.width.is_some()
+                        || style.height_px.is_some()
+                        || style.padding != [0.0; 4]))
+            {
+                blocks.push(SafeBlock::Layout {
+                    style,
+                    blocks: children,
+                });
+            }
+        }
+    }
 }
 
 /// Converts untrusted HTML into a strictly sanitized, rich native document preserving:
@@ -324,6 +401,7 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
     let mut i = 0usize;
     let mut skip_until_tag: Option<&'static str> = None;
     let mut stack: Vec<StyleFrame> = Vec::with_capacity(24);
+    let mut nodes = 0;
 
     let mut cur_spans: Vec<InlineSpan> = Vec::new();
     let mut cur_block_kind: Option<BlockKind> = None;
@@ -422,7 +500,7 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
     };
 
     while i < bytes.len() {
-        if blocks.len() >= MAX_HTML_NODES {
+        if nodes >= MAX_HTML_NODES {
             truncated = true;
             break;
         }
@@ -464,6 +542,7 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
             }
 
             if !is_closing {
+                nodes += 1;
                 match tag_name.as_str() {
                     "script" => {
                         if !is_self_closing {
@@ -520,6 +599,9 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
                         continue;
                     }
                     "hr" => {
+                        if stack.iter().any(|frame| frame.hidden) {
+                            continue;
+                        }
                         flush_block(
                             &mut cur_spans,
                             &mut cur_block_kind,
@@ -539,8 +621,28 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
                         if active.hidden {
                             continue;
                         }
-                        let css = parse_inline_css(extract_attr(tag_body, "style").as_deref().unwrap_or(""));
-                        if css.hidden || is_tiny_tracker_img(tag_body) {
+                        let css = parse_inline_css(
+                            extract_attr(tag_body, "style").as_deref().unwrap_or(""),
+                        );
+                        let width = css.width.or_else(|| {
+                            if css.auto_width {
+                                return None;
+                            }
+                            extract_attr(tag_body, "width")
+                                .as_deref()
+                                .and_then(parse_email_length)
+                        });
+                        let height = css.height.or_else(|| {
+                            if css.auto_height {
+                                return None;
+                            }
+                            extract_attr(tag_body, "height")
+                                .as_deref()
+                                .and_then(parse_email_length)
+                        });
+                        if css.hidden || [width, height].iter().all(|dimension| {
+                            matches!(dimension, Some(EmailLength::Pixels(value)) if *value <= 2.0)
+                        }) {
                             continue;
                         }
                         if let Some(src) = extract_attr(tag_body, "src") {
@@ -564,6 +666,17 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
                                         src: src_decoded,
                                         alt,
                                         domain,
+                                        href: active.href,
+                                        width,
+                                        height,
+                                        max_width: css.max_width,
+                                        align: if css.center_margin {
+                                            TextAlign::Center
+                                        } else {
+                                            active.align
+                                        },
+                                        radius: css.radius,
+                                        margin_y: [css.margin[0], css.margin[2]],
                                     });
                                 }
                             }
@@ -587,7 +700,28 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
                 }
 
                 if !is_self_closing && !is_void_tag(&tag_name) {
-                    let frame = build_style_frame(&tag_name, tag_body);
+                    if stack.len() >= 64 {
+                        truncated = true;
+                        break;
+                    }
+                    // HTML permits omitted cell and row end tags within the current table.
+                    if matches!(tag_name.as_str(), "tr" | "td" | "th") {
+                        let after_table = stack
+                            .iter()
+                            .rposition(|frame| frame.tag == "table")
+                            .map_or(0, |index| index + 1);
+                        if let Some(index) = stack[after_table..].iter().position(|frame| {
+                            frame.tag == "td"
+                                || frame.tag == "th"
+                                || (tag_name == "tr" && frame.tag == "tr")
+                        }) {
+                            close_style_frames(&mut stack, after_table + index, &mut blocks);
+                        }
+                    }
+                    let mut frame = build_style_frame(&tag_name, tag_body, blocks.len());
+                    if stack.iter().any(|ancestor| ancestor.hidden) {
+                        frame.layout = None;
+                    }
                     stack.push(frame);
                 }
             } else {
@@ -605,14 +739,14 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
                 }
                 // Pop matching frame from stack (gracefully handles unclosed tags in messy email HTML)
                 if let Some(pos) = stack.iter().rposition(|f| f.tag == tag_name) {
-                    stack.truncate(pos);
+                    close_style_frames(&mut stack, pos, &mut blocks);
                 }
             }
         } else {
             let next_lt = html[i..].find('<').map(|p| i + p).unwrap_or(bytes.len());
             if skip_until_tag.is_none() {
                 let active = compute_active_style(&stack);
-                if !active.hidden {
+                if !active.hidden && active.font_size_px.is_none_or(|size| size > 1.0) {
                     let raw_chunk = &html[i..next_lt];
                     let decoded = decode_html_entities(raw_chunk);
                     let in_pre = active.block_kind == Some(BlockKind::Code);
@@ -700,6 +834,7 @@ pub fn html_to_safe_document(html: &str) -> SafeDocument {
         &mut pending_space,
         &mut blocks,
     );
+    close_style_frames(&mut stack, 0, &mut blocks);
 
     SafeDocument {
         blocks,
@@ -772,7 +907,7 @@ fn spans_to_plain(spans: &[InlineSpan]) -> String {
 
 pub fn safe_document_to_plain(doc: &SafeDocument) -> String {
     let mut out = String::new();
-    for b in &doc.blocks {
+    for b in walk_safe_blocks(&doc.blocks) {
         match b {
             SafeBlock::Heading { spans, .. } => {
                 out.push_str(&spans_to_plain(spans));
@@ -805,6 +940,7 @@ pub fn safe_document_to_plain(doc: &SafeDocument) -> String {
             SafeBlock::RemoteImage { alt, domain, .. } => {
                 out.push_str(&format!("[Image: {alt} ({domain})]\n"));
             }
+            SafeBlock::Layout { .. } => unreachable!("walk_safe_blocks yields only content"),
         }
     }
     out
@@ -843,19 +979,45 @@ fn is_block_tag(tag: &str) -> bool {
 fn is_void_tag(tag: &str) -> bool {
     matches!(
         tag,
-        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr"
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
     )
 }
 
-fn is_tiny_tracker_img(tag_body: &str) -> bool {
-    let parse_dim = |attr: &str| -> Option<u32> {
-        extract_attr(tag_body, attr)?
-            .trim()
-            .trim_end_matches("px")
-            .parse::<u32>()
-            .ok()
-    };
-    matches!((parse_dim("width"), parse_dim("height")), (Some(w), Some(h)) if w <= 2 && h <= 2)
+fn parse_email_length(value: &str) -> Option<EmailLength> {
+    let value = value.trim();
+    let (number, percent) = value.strip_suffix('%').map_or_else(
+        || (value.strip_suffix("px").unwrap_or(value), false),
+        |number| (number, true),
+    );
+    let number: f32 = number.trim().parse().ok()?;
+    if !number.is_finite() || number < 0.0 {
+        return None;
+    }
+    Some(if percent {
+        EmailLength::Fraction(number.min(100.0) / 100.0)
+    } else {
+        EmailLength::Pixels(number.min(4096.0))
+    })
+}
+
+fn pixel_length(value: &str) -> Option<f32> {
+    match parse_email_length(value)? {
+        EmailLength::Pixels(value) => Some(value),
+        EmailLength::Fraction(_) => None,
+    }
 }
 
 fn find_tag_end(s: &str) -> Option<usize> {
@@ -875,7 +1037,7 @@ fn find_tag_end(s: &str) -> Option<usize> {
     None
 }
 
-fn build_style_frame(tag_name: &str, tag_body: &str) -> StyleFrame {
+fn build_style_frame(tag_name: &str, tag_body: &str, block_start: usize) -> StyleFrame {
     let css = parse_inline_css(extract_attr(tag_body, "style").as_deref().unwrap_or(""));
 
     let mut bold = css.bold;
@@ -940,6 +1102,53 @@ fn build_style_frame(tag_name: &str, tag_body: &str) -> StyleFrame {
         _ => {}
     }
 
+    let layout_kind = match tag_name {
+        "table" => Some(EmailLayoutKind::Table),
+        "tr" => Some(EmailLayoutKind::Row),
+        "td" | "th" => Some(EmailLayoutKind::Cell),
+        "div" | "section" | "article" | "center"
+            if css.width.is_some() || css.max_width.is_some() =>
+        {
+            Some(EmailLayoutKind::Section)
+        }
+        _ => None,
+    };
+    let layout = layout_kind.filter(|_| !css.hidden).map(|kind| {
+        let width = css.width.or_else(|| {
+            extract_attr(tag_body, "width")
+                .as_deref()
+                .and_then(parse_email_length)
+        });
+        let height_px = match css.height {
+            Some(EmailLength::Pixels(value)) => Some(value),
+            _ => extract_attr(tag_body, "height")
+                .as_deref()
+                .and_then(pixel_length),
+        };
+        (
+            block_start,
+            EmailLayout {
+                kind,
+                width,
+                max_width: css.max_width,
+                height_px,
+                padding: css.padding,
+                align: if css.center_margin {
+                    TextAlign::Center
+                } else {
+                    align.unwrap_or_default()
+                },
+                border: css.border,
+                border_top: css.border_top,
+                border_bottom: css.border_bottom,
+                radius: css.radius,
+            },
+        )
+    });
+    // The table's legacy align attribute positions the table itself.
+    if tag_name == "table" {
+        align = css.align;
+    }
     StyleFrame {
         tag: tag_name.to_string(),
         bold,
@@ -954,6 +1163,7 @@ fn build_style_frame(tag_name: &str, tag_body: &str) -> StyleFrame {
         href,
         hidden: css.hidden,
         block_kind,
+        layout,
     }
 }
 
@@ -968,6 +1178,18 @@ struct ParsedCss {
     font_size_px: Option<f32>,
     align: Option<TextAlign>,
     hidden: bool,
+    width: Option<EmailLength>,
+    height: Option<EmailLength>,
+    auto_width: bool,
+    auto_height: bool,
+    max_width: Option<EmailLength>,
+    padding: [f32; 4],
+    margin: [f32; 4],
+    radius: f32,
+    border: Option<u32>,
+    border_top: Option<u32>,
+    border_bottom: Option<u32>,
+    center_margin: bool,
 }
 
 fn parse_inline_css(style: &str) -> ParsedCss {
@@ -989,6 +1211,61 @@ fn parse_inline_css(style: &str) -> ParsedCss {
             "mso-hide" if val_lower == "all" => out.hidden = true,
             "opacity" if val_lower == "0" => out.hidden = true,
             "max-height" if val_lower == "0" || val_lower == "0px" => out.hidden = true,
+            "width" | "height" => {
+                let auto = val_lower == "auto";
+                let length = parse_email_length(&val_lower);
+                if auto || length.is_some() {
+                    if key == "width" {
+                        out.width = length;
+                        out.auto_width = auto;
+                    } else {
+                        out.height = length;
+                        out.auto_height = auto;
+                    }
+                }
+            }
+            "max-width" => out.max_width = parse_email_length(&val_lower),
+            "margin" => {
+                let parts: Vec<_> = val_lower.split_whitespace().collect();
+                out.center_margin = matches!(
+                    parts.as_slice(),
+                    ["auto"] | [_, "auto"] | [_, "auto", _] | [_, "auto", _, "auto"]
+                );
+                out.margin = parse_box_spacing(&parts, out.margin);
+            }
+            "padding" => {
+                out.padding = parse_box_spacing(
+                    &val_lower.split_whitespace().collect::<Vec<_>>(),
+                    out.padding,
+                );
+            }
+            "margin-top" | "margin-bottom" => {
+                if let Some(value) = pixel_length(&val_lower) {
+                    out.margin[if key == "margin-top" { 0 } else { 2 }] = value.min(48.0);
+                }
+            }
+            "padding-top" | "padding-right" | "padding-bottom" | "padding-left" => {
+                let side = match key.as_str() {
+                    "padding-top" => 0,
+                    "padding-right" => 1,
+                    "padding-bottom" => 2,
+                    _ => 3,
+                };
+                if let Some(value) = pixel_length(&val_lower) {
+                    out.padding[side] = value.min(48.0);
+                }
+            }
+            "border-radius" => out.radius = pixel_length(&val_lower).unwrap_or(0.0).min(48.0),
+            "border" | "border-top" | "border-bottom" => {
+                if val_lower.split_whitespace().any(|token| token == "solid") {
+                    let color = val_lower.split_whitespace().find_map(parse_css_color);
+                    match key.as_str() {
+                        "border" => out.border = color,
+                        "border-top" => out.border_top = color,
+                        _ => out.border_bottom = color,
+                    }
+                }
+            }
             "font-weight" => {
                 if val_lower == "bold" || val_lower == "bolder" {
                     out.bold = Some(true);
@@ -1036,11 +1313,7 @@ fn parse_inline_css(style: &str) -> ParsedCss {
             }
             "font-size" => {
                 if let Some(px_val) = parse_font_size_px(&val_lower) {
-                    if px_val <= 1.0 {
-                        out.hidden = true;
-                    } else {
-                        out.font_size_px = Some(px_val);
-                    }
+                    out.font_size_px = Some(px_val);
                 }
             }
             "text-align" => match val_lower.as_str() {
@@ -1053,6 +1326,21 @@ fn parse_inline_css(style: &str) -> ParsedCss {
         }
     }
     out
+}
+
+fn parse_box_spacing(parts: &[&str], previous: [f32; 4]) -> [f32; 4] {
+    let values: Option<Vec<_>> = parts.iter().map(|part| {
+        if *part == "auto" { Some(0.0) } else { pixel_length(part) }
+    }).collect();
+    let Some(values) = values else { return previous };
+    let sides = match values.as_slice() {
+        &[a] => [a; 4],
+        &[a, b] => [a, b, a, b],
+        &[a, b, c] => [a, b, c, b],
+        &[a, b, c, d] => [a, b, c, d],
+        _ => previous,
+    };
+    sides.map(|value| value.min(48.0))
 }
 
 fn parse_font_size_px(v: &str) -> Option<f32> {
@@ -1329,14 +1617,14 @@ mod tests {
         assert!(!plain.contains("Hidden Preheader"));
 
         // Heading promoted with blue color & large font size
-        assert!(doc.blocks.iter().any(|b| matches!(
+        assert!(walk_safe_blocks(&doc.blocks).any(|b| matches!(
             b,
             SafeBlock::Heading { spans, font_size_px: Some(fs), .. }
             if *fs > 30.0 && spans[0].text == "新应用有权访问你的数据" && spans[0].color_rgb == Some(0x2672ec)
         )));
 
         // Inline link stays inside the same paragraph without breaking punctuation onto a new line
-        assert!(doc.blocks.iter().any(|b| matches!(
+        assert!(walk_safe_blocks(&doc.blocks).any(|b| matches!(
             b,
             SafeBlock::Paragraph { spans, .. }
             if spans_to_plain(spans) == "iMail 已连接到 Microsoft 帐户 do**t@outlook.com。"
@@ -1344,24 +1632,73 @@ mod tests {
         )));
 
         // CTA button detected with Microsoft blue background
-        assert!(doc.blocks.iter().any(|b| matches!(
+        assert!(walk_safe_blocks(&doc.blocks).any(|b| matches!(
             b,
             SafeBlock::Button { text, bg_rgb: 0x2672ec, .. } if text == "管理应用"
         )));
 
         // Inline link between Chinese text stays on one line
-        assert!(doc.blocks.iter().any(|b| matches!(
+        assert!(walk_safe_blocks(&doc.blocks).any(|b| matches!(
             b,
             SafeBlock::Paragraph { spans, .. }
             if spans_to_plain(spans) == "也可以选择退出或更改接收安全通知的位置。"
         )));
 
         // `<br/>` keeps sign-off together in a single block
-        assert!(doc.blocks.iter().any(|b| matches!(
+        assert!(walk_safe_blocks(&doc.blocks).any(|b| matches!(
             b,
             SafeBlock::Paragraph { spans, .. }
             if spans_to_plain(spans) == "谢谢!\nMicrosoft 帐户团队"
         )));
+    }
+
+    #[test]
+    fn preserves_linked_icons_and_responsive_images_in_email_tables() {
+        let doc = html_to_safe_document(
+            r#"
+            <table align="center" style="max-width:480px;margin:0 auto">
+              <tr><td width="32"><a href="https://example.org/">
+                <img width="2084" height="2084" style="width:32px;height:auto" src="https://example.org/logo.png">
+              <td align="right">Profile</td></tr>
+              <tr><td style="padding:16px;border:1px solid transparent">
+                <img width="500px" height="200px" style="max-width:100%;border-radius:8px" src="https://example.org/map.png">
+                <table><tr><td style="font-size:0px"><img width="24" height="24" src="https://example.org/pin.png"></td><td>Location</td></tr></table>
+                <img style="width:1px;height:1px" src="https://example.org/tracker.png">
+                <span style="display:none"><img width="24" height="24" src="https://example.org/hidden.png"></span>
+              </td></tr>
+            </table>
+        "#,
+        );
+        assert_eq!(doc.remote_image_count, 3);
+        let [SafeBlock::Layout { style, blocks }] = doc.blocks.as_slice() else {
+            panic!("expected one table");
+        };
+        assert_eq!(style.kind, EmailLayoutKind::Table);
+        assert_eq!(style.align, TextAlign::Center);
+        assert_eq!(style.max_width, Some(EmailLength::Pixels(480.0)));
+        let SafeBlock::Layout { blocks: header, .. } = &blocks[0] else {
+            panic!("expected header row");
+        };
+        assert_eq!(
+            header.len(),
+            2,
+            "omitted cell end tags must preserve both columns"
+        );
+        assert!(walk_safe_blocks(header).any(|block| matches!(block,
+            SafeBlock::RemoteImage { width: Some(EmailLength::Pixels(32.0)), height: None, href: Some(link), .. }
+            if link == "https://example.org/"
+        )));
+        assert!(walk_safe_blocks(blocks).any(|block| matches!(
+            block,
+            SafeBlock::RemoteImage {
+                width: Some(EmailLength::Pixels(500.0)),
+                height: Some(EmailLength::Pixels(200.0)),
+                max_width: Some(EmailLength::Fraction(1.0)),
+                radius: 8.0,
+                ..
+            }
+        )));
+        assert!(safe_document_to_plain(&doc).contains("Location"));
     }
 
     #[test]
