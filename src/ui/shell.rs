@@ -1,4 +1,5 @@
 use crate::i18n::strings;
+use crate::link_safety::{LinkSafetyLevel, LinkSafetyReport, check_link_safety};
 use crate::ui::components::*;
 use crate::ui::UI_FRAME_INTERVAL;
 use crate::ui::desktop_notification::{
@@ -539,8 +540,20 @@ pub struct IMailApp {
     confirm_modal: Option<ConfirmModalKind>,
     confirm_checked: bool,
 
+    // Email hyperlink security review modal
+    link_safety_modal: Option<LinkSafetyModalState>,
+    link_safety_seq: u64,
+
     toast: Option<ToastState>,
     toast_epoch: usize,
+}
+
+#[derive(Clone)]
+struct LinkSafetyModalState {
+    request_id: u64,
+    url: String,
+    checking: bool,
+    report: Option<LinkSafetyReport>,
 }
 
 fn sync_component_theme(mode: ThemeMode, window: &mut Window, cx: &mut App) {
@@ -888,6 +901,8 @@ impl IMailApp {
             netease_verification: None,
             confirm_modal: None,
             confirm_checked: false,
+            link_safety_modal: None,
+            link_safety_seq: 0,
             toast: None,
             toast_epoch: 0,
         };
@@ -4119,7 +4134,7 @@ impl IMailApp {
                                     )
                                     .child(div().h(px(1.0)).w_full().bg(p.bg_field)),
                             )
-                            .child(if let Some(doc) = safe_doc {
+                            .child({
                                 let render_rich_spans = |id_key: String,
                                                          spans: &[InlineSpan],
                                                          base_size: f32,
@@ -4157,20 +4172,25 @@ impl IMailApp {
                                         let first_href = link_targets
                                             .first()
                                             .map(|(h, _)| h.clone());
+                                        let entity = cx.entity().clone();
                                         let styled = StyledText::new(full_text).with_highlights(highlights);
                                         let interactive = InteractiveText::new(
                                             SharedString::from(id_key),
                                             styled,
                                         )
-                                        .on_click(ranges_only, move |ix, _, _| {
+                                        .on_click(ranges_only, move |ix, _, cx| {
                                             if let Some((href, _)) = link_targets.get(ix) {
-                                                let _ = platform_windows::open_external_url(href);
+                                                let target = href.clone();
+                                                entity.update(cx, |this, cx| {
+                                                    this.request_open_email_link(target, cx);
+                                                });
                                             }
                                         });
                                         div()
                                             .w_full()
                                             .min_w_0()
                                             .whitespace_normal()
+                                            .cursor_pointer()
                                             .text_size(px(base_size))
                                             .line_height(px((base_size * 1.58).max(20.0)))
                                             .font_weight(base_weight)
@@ -4195,6 +4215,8 @@ impl IMailApp {
                                             .into_any_element()
                                     }
                                 };
+
+                                if let Some(doc) = safe_doc {
 
                                 email_layout::render_document(&doc.blocks, body_width, p, |bi, block, available| {
                                         let order = 10 + bi as u64;
@@ -4354,19 +4376,8 @@ impl IMailApp {
                                                         .cursor_pointer()
                                                         .child(text.clone())
                                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                                            match platform_windows::open_external_url(&href_open) {
-                                                                Ok(_) => this.show_toast(
-                                                                    true,
-                                                                    format!("已在浏览器打开: {domain_toast}"),
-                                                                    cx,
-                                                                ),
-                                                                Err(e) => this.show_toast(
-                                                                    false,
-                                                                    format!("链接打开失败: {e}"),
-                                                                    cx,
-                                                                ),
-                                                            }
-                                                            cx.notify();
+                                                            let _ = &domain_toast;
+                                                            this.request_open_email_link(href_open.clone(), cx);
                                                         }))
                                                         .on_mouse_down(
                                                             MouseButton::Right,
@@ -4421,12 +4432,16 @@ impl IMailApp {
                                                             .object_fit(ObjectFit::Fill);
                                                         return if let Some(href) = href {
                                                             let target = href.clone();
+                                                            let entity = cx.entity().clone();
                                                             align_image.child(
                                                                 div().id(SharedString::from(format!("r-{ep}-img-{bi}")))
                                                                     .w(px(w)).max_w_full().cursor_pointer()
                                                                     .child(picture)
-                                                                    .on_click(move |_, _, _| {
-                                                                        let _ = platform_windows::open_external_url(&target);
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let url = target.clone();
+                                                                        entity.update(cx, |this, cx| {
+                                                                            this.request_open_email_link(url, cx);
+                                                                        });
                                                                     }),
                                                             ).into_any_element()
                                                         } else {
@@ -4450,13 +4465,17 @@ impl IMailApp {
                                                         return div().into_any_element();
                                                     }
                                                     let target = href.as_ref().unwrap_or(src).clone();
+                                                    let entity = cx.entity().clone();
                                                     return div()
                                                         .id(SharedString::from(format!("r-{ep}-img-fallback-{bi}")))
                                                         .py(px(2.0)).text_size(px(12.0)).text_color(p.text_muted)
                                                         .cursor_pointer()
                                                         .child(format!("[{alt}] ↗"))
-                                                        .on_click(move |_, _, _| {
-                                                            let _ = platform_windows::open_external_url(&target);
+                                                        .on_click(move |_, _, cx| {
+                                                            let url = target.clone();
+                                                            entity.update(cx, |this, cx| {
+                                                                this.request_open_email_link(url, cx);
+                                                            });
                                                         })
                                                         .into_any_element();
                                                 } else if zh {
@@ -4482,11 +4501,31 @@ impl IMailApp {
                                             return div().h(px(10.0)).into_any_element();
                                         }
                                         let is_quote = line.trim_start().starts_with('>');
+                                        let line_color = if is_quote { p.text_muted } else { p.text_primary };
+                                        if line.contains("http://") || line.contains("https://") {
+                                            let spans: Vec<InlineSpan> = mime_reader::split_text_with_urls(line)
+                                                .into_iter()
+                                                .map(|(seg, href)| {
+                                                    let mut sp = InlineSpan::plain(seg);
+                                                    sp.href = href;
+                                                    sp
+                                                })
+                                                .collect();
+                                            return render_rich_spans(
+                                                format!("r-{ep}-ln-{li}"),
+                                                &spans,
+                                                14.0,
+                                                FontWeight::NORMAL,
+                                                line_color,
+                                                10 + li as u64,
+                                                cx,
+                                            );
+                                        }
                                         div()
                                             .cursor_text()
                                             .text_size(px(14.0))
                                             .line_height(px(22.0))
-                                            .text_color(if is_quote { p.text_muted } else { p.text_primary })
+                                            .text_color(line_color)
                                             .child(
                                                 SelectableText::new(
                                                     SharedString::from(format!("r-{ep}-ln-{li}")),
@@ -4498,6 +4537,7 @@ impl IMailApp {
                                             .into_any_element()
                                     }))
                                     .into_any_element()
+                            }
                             })
                             .when(!detail.attachments.is_empty(), |el| {
                                 el.child(
@@ -6438,6 +6478,429 @@ impl IMailApp {
             )
     }
 
+    fn request_open_email_link(&mut self, raw_url: String, cx: &mut Context<Self>) {
+        let trimmed = raw_url.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.link_safety_seq = self.link_safety_seq.wrapping_add(1);
+        let req_id = self.link_safety_seq;
+        self.link_safety_modal = Some(LinkSafetyModalState {
+            request_id: req_id,
+            url: trimmed.clone(),
+            checking: true,
+            report: None,
+        });
+        cx.notify();
+
+        let runtime = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let report = match runtime.spawn(check_link_safety(trimmed)).await {
+                Ok(report) => report,
+                Err(_) => return,
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(modal) = this.link_safety_modal.as_mut() {
+                    if modal.request_id == req_id {
+                        modal.checking = false;
+                        modal.report = Some(report);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Link security review modal: displays full URL, runs local + online safety checks,
+    /// shows verdict & details, and asks the user to Cancel or Confirm opening in default browser.
+    fn render_link_safety_modal(
+        &self,
+        modal: &LinkSafetyModalState,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let zh = self.settings.locale == Locale::ZhCn;
+        let url_for_copy = modal.url.clone();
+        let url_for_open = modal.url.clone();
+
+        let (badge_bg, badge_fg, header_icon, status_title) = if modal.checking {
+            (
+                p.bg_subtle,
+                p.accent_blue,
+                IconName::Shield,
+                if zh { "正在审查链接安全性…" } else { "Checking link safety…" },
+            )
+        } else if let Some(ref rep) = modal.report {
+            match rep.level {
+                LinkSafetyLevel::Safe => (
+                    p.accent_green_soft,
+                    p.accent_green,
+                    IconName::ShieldCheck,
+                    if zh { "安全审查通过" } else { "Link Looks Safe" },
+                ),
+                LinkSafetyLevel::Caution => (
+                    p.warning_soft,
+                    p.warning,
+                    IconName::TriangleAlert,
+                    if zh { "存在需要注意的风险" } else { "Proceed With Caution" },
+                ),
+                LinkSafetyLevel::Dangerous => (
+                    p.danger_soft,
+                    p.danger,
+                    IconName::ShieldAlert,
+                    if zh { "检测到高危安全风险" } else { "High Security Risk Detected" },
+                ),
+            }
+        } else {
+            (
+                p.bg_subtle,
+                p.text_secondary,
+                IconName::Shield,
+                if zh { "链接安全审查" } else { "Link Security Check" },
+            )
+        };
+
+        let is_dangerous = modal
+            .report
+            .as_ref()
+            .is_some_and(|r| r.level == LinkSafetyLevel::Dangerous);
+
+        div()
+            .id("link-safety-modal-backdrop")
+            .occlude()
+            .absolute()
+            .top(px(40.0))
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .bg(p.bg_modal_scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(20.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.link_safety_modal = None;
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .id("link-safety-modal-card")
+                    .occlude()
+                    .w_full()
+                    .max_w(px(520.0))
+                    .p(px(22.0))
+                    .rounded(px(14.0))
+                    .bg(p.bg_surface)
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    // Header
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .child(
+                                        div()
+                                            .size(px(28.0))
+                                            .rounded(px(8.0))
+                                            .bg(badge_bg)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(lucide_icon(header_icon, 15.0, badge_fg)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child(if zh { "外部链接安全审查" } else { "External Link Security Check" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("link-safety-close-btn")
+                                    .size(px(26.0))
+                                    .rounded(px(7.0))
+                                    .hover(|st| st.bg(p.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .child(lucide_icon(IconName::X, 14.0, p.text_secondary))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.link_safety_modal = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    // Full URL box
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_muted)
+                                            .child(if zh { "完整目标链接" } else { "Full Destination URL" }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("link-safety-copy-btn")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(p.bg_subtle)
+                                            .hover(|st| st.bg(p.bg_hover))
+                                            .text_size(px(11.0))
+                                            .text_color(p.text_secondary)
+                                            .cursor_pointer()
+                                            .child(if zh { "复制链接" } else { "Copy URL" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    url_for_copy.clone(),
+                                                ));
+                                                this.show_toast(
+                                                    true,
+                                                    if zh { "已复制完整链接" } else { "URL copied" },
+                                                    cx,
+                                                );
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .max_h(px(108.0))
+                                    .overflow_hidden()
+                                    .p(px(10.0))
+                                    .rounded(px(9.0))
+                                    .bg(p.bg_subtle)
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(p.text_primary)
+                                    .whitespace_normal()
+                                    .child(modal.url.clone()),
+                            ),
+                    )
+                    // Safety status & details
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(10.0))
+                            .bg(badge_bg)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(badge_fg)
+                                            .child(status_title),
+                                    )
+                                    .when_some(modal.report.as_ref(), |el, rep| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(p.text_muted)
+                                                .child(format!("{} ms", rep.elapsed_ms)),
+                                        )
+                                    }),
+                            )
+                            .child(if modal.checking {
+                                div()
+                                    .text_size(px(12.0))
+                                    .line_height(px(18.0))
+                                    .text_color(p.text_secondary)
+                                    .child(if zh {
+                                        "正在并行检测：本地钓鱼特征 · 阿里 DNS 解析 · 安全 DNS 拦截库 · URLhaus 威胁情报…"
+                                    } else {
+                                        "Running local heuristics, AliDNS, Security DNS filter, and URLhaus threat intel…"
+                                    })
+                                    .into_any_element()
+                            } else if let Some(ref rep) = modal.report {
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .line_height(px(18.0))
+                                            .text_color(p.text_primary)
+                                            .child(if zh {
+                                                rep.summary_zh.clone()
+                                            } else {
+                                                rep.summary_en.clone()
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(4.0))
+                                            .pt(px(2.0))
+                                            .children(rep.items.iter().map(|item| {
+                                                let dot_color = match item.severity {
+                                                    LinkSafetyLevel::Safe => p.accent_green,
+                                                    LinkSafetyLevel::Caution => p.warning,
+                                                    LinkSafetyLevel::Dangerous => p.danger,
+                                                };
+                                                div()
+                                                    .flex()
+                                                    .items_start()
+                                                    .gap(px(7.0))
+                                                    .text_size(px(11.5))
+                                                    .line_height(px(17.0))
+                                                    .child(
+                                                        div()
+                                                            .mt(px(6.0))
+                                                            .size(px(6.0))
+                                                            .rounded_full()
+                                                            .flex_shrink_0()
+                                                            .bg(dot_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .text_color(p.text_secondary)
+                                                            .child(format!(
+                                                                "{}：{}",
+                                                                if zh { &item.label_zh } else { &item.label_en },
+                                                                if zh { &item.detail_zh } else { &item.detail_en },
+                                                            )),
+                                                    )
+                                            })),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    )
+                    // Ask user confirmation
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.text_secondary)
+                            .child(if zh {
+                                "确认使用系统默认浏览器前往该链接吗？"
+                            } else {
+                                "Do you want to open this link in your default browser?"
+                            }),
+                    )
+                    // Action buttons: Cancel & Confirm
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(10.0))
+                            .pt(px(2.0))
+                            .child(
+                                div()
+                                    .id("link-safety-cancel-btn")
+                                    .px(px(16.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(p.bg_subtle)
+                                    .hover(|st| st.bg(p.bg_hover))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .cursor_pointer()
+                                    .child(if zh { "取消" } else { "Cancel" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.link_safety_modal = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("link-safety-confirm-btn")
+                                    .px(px(18.0))
+                                    .py(px(8.0))
+                                    .rounded(px(8.0))
+                                    .bg(if is_dangerous {
+                                        p.danger
+                                    } else {
+                                        p.accent_green
+                                    })
+                                    .hover(|st| {
+                                        st.bg(if is_dangerous {
+                                            p.danger
+                                        } else {
+                                            p.accent_green_hover
+                                        })
+                                        .opacity(0.92)
+                                    })
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(0xFFFFFF))
+                                    .cursor_pointer()
+                                    .child(if zh { "确定" } else { "Open Link" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let target = url_for_open.clone();
+                                        this.link_safety_modal = None;
+                                        match platform_windows::open_external_url(&target) {
+                                            Ok(_) => {
+                                                let host = mime_reader::extract_safe_http_domain(&target)
+                                                    .unwrap_or_else(|| target.clone());
+                                                this.show_toast(
+                                                    true,
+                                                    if zh {
+                                                        format!("已在默认浏览器打开: {host}")
+                                                    } else {
+                                                        format!("Opened in browser: {host}")
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                this.show_toast(
+                                                    false,
+                                                    if zh {
+                                                        format!("链接打开失败: {e}")
+                                                    } else {
+                                                        format!("Failed to open link: {e}")
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     /// High-risk & cache-clear confirmation modal with mandatory double-confirmation checkbox for factory reset.
     fn render_confirm_modal(
         &self,
@@ -8075,6 +8538,9 @@ impl Render for IMailApp {
             })
             .when_some(self.confirm_modal, |el, kind| {
                 el.child(self.render_confirm_modal(kind, p, cx))
+            })
+            .when_some(self.link_safety_modal.clone(), |el, modal| {
+                el.child(self.render_link_safety_modal(&modal, p, cx))
             })
     }
 }

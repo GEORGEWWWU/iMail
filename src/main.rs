@@ -4,6 +4,7 @@
 mod updater;
 
 mod i18n;
+mod link_safety;
 mod ui;
 
 use domain::ThemeMode;

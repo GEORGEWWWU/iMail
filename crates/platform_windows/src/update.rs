@@ -108,6 +108,141 @@ impl HttpBody {
             })
         }
     }
+
+    /// Lightweight synchronous HTTP/HTTPS GET or POST using WinHTTP (respects Windows system proxy)
+    /// with custom headers and a bounded timeout & response size.
+    pub fn request_bytes(
+        method: &str,
+        url: &url::Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_ms: i32,
+        max_bytes: usize,
+    ) -> Result<(u32, Vec<u8>)> {
+        if url.scheme() == "http" {
+            return Self::request_bytes_with_access(
+                method,
+                url,
+                headers,
+                body,
+                timeout_ms,
+                max_bytes,
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+            );
+        }
+        match Self::request_bytes_with_access(
+            method,
+            url,
+            headers,
+            body,
+            timeout_ms,
+            max_bytes,
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+        ) {
+            Ok(resp) => Ok(resp),
+            Err(proxy_error) => Self::request_bytes_with_access(
+                method,
+                url,
+                headers,
+                body,
+                timeout_ms,
+                max_bytes,
+                WINHTTP_ACCESS_TYPE_NO_PROXY,
+            )
+            .with_context(|| format!("Windows proxy route failed: {proxy_error:#}")),
+        }
+    }
+
+    fn request_bytes_with_access(
+        method: &str,
+        url: &url::Url,
+        headers: &[(&str, &str)],
+        body: Option<&[u8]>,
+        timeout_ms: i32,
+        max_bytes: usize,
+        access: WINHTTP_ACCESS_TYPE,
+    ) -> Result<(u32, Vec<u8>)> {
+        let wide = |value: &str| value.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        let verb = wide(method);
+        let host = wide(url.host_str().context("Missing HTTP host")?);
+        let path = wide(&url[url::Position::BeforePath..url::Position::AfterQuery]);
+        let port = url.port_or_known_default().context("Missing HTTP port")?;
+        let flags = if url.scheme() == "https" {
+            WINHTTP_FLAG_SECURE
+        } else {
+            Default::default()
+        };
+        let header_block = if headers.is_empty() {
+            None
+        } else {
+            let joined = headers
+                .iter()
+                .map(|(k, v)| format!("{k}: {v}\r\n"))
+                .collect::<String>();
+            Some(joined.encode_utf16().collect::<Vec<u16>>())
+        };
+        unsafe {
+            let session = HttpHandle::new(WinHttpOpen(
+                w!("iMail LinkSafety/1.0"),
+                access,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            ))?;
+            WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms)?;
+            let connection =
+                HttpHandle::new(WinHttpConnect(session.0, PCWSTR(host.as_ptr()), port, 0))?;
+            let request = HttpHandle::new(WinHttpOpenRequest(
+                connection.0,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(path.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                null(),
+                flags,
+            ))?;
+            let redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+            let _ = WinHttpSetOption(
+                Some(request.0),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(&redirect_policy.to_ne_bytes()),
+            );
+            let body_slice = body.unwrap_or(&[]);
+            let body_ptr = if body_slice.is_empty() {
+                None
+            } else {
+                Some(body_slice.as_ptr() as *const c_void)
+            };
+            WinHttpSendRequest(
+                request.0,
+                header_block.as_deref(),
+                body_ptr,
+                body_slice.len() as u32,
+                body_slice.len() as u32,
+                0,
+            )?;
+            WinHttpReceiveResponse(request.0, null_mut())?;
+            let mut status = 0u32;
+            let mut size = size_of::<u32>() as u32;
+            WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status as *mut u32).cast()),
+                &mut size,
+                null_mut(),
+            )?;
+            let mut http_body = Self {
+                request,
+                _connection: connection,
+                _session: session,
+            };
+            let mut out = Vec::new();
+            let mut reader = (&mut http_body).take(max_bytes as u64);
+            reader.read_to_end(&mut out)?;
+            Ok((status, out))
+        }
+    }
 }
 
 impl Read for HttpBody {

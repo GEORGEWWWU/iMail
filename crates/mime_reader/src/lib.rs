@@ -848,6 +848,24 @@ fn push_span(spans: &mut Vec<InlineSpan>, text: &str, style: &ActiveStyle) {
     if text.is_empty() {
         return;
     }
+    if style.href.is_none() && (text.contains("http://") || text.contains("https://")) {
+        for (segment, detected_url) in split_text_with_urls(text) {
+            if segment.is_empty() {
+                continue;
+            }
+            let mut seg_style = style.clone();
+            seg_style.href = detected_url;
+            push_span_raw(spans, &segment, &seg_style);
+        }
+        return;
+    }
+    push_span_raw(spans, text, style);
+}
+
+fn push_span_raw(spans: &mut Vec<InlineSpan>, text: &str, style: &ActiveStyle) {
+    if text.is_empty() {
+        return;
+    }
     if let Some(last) = spans.last_mut() {
         if last.bold == style.bold
             && last.italic == style.italic
@@ -1450,6 +1468,71 @@ pub fn extract_safe_http_domain(raw_url: &str) -> Option<String> {
         "http" | "https" => parsed.host_str().map(|h| h.to_string()),
         _ => None,
     }
+}
+
+/// Splits plain text into alternating `(segment_text, Option<safe_http_url>)` parts,
+/// recognizing bare `http://` and `https://` URLs while trimming trailing punctuation.
+pub fn split_text_with_urls(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    let bytes = text.as_bytes();
+
+    while cursor < text.len() {
+        let rest = &text[cursor..];
+        let next_https = rest.find("https://");
+        let next_http = rest.find("http://");
+        let rel = match (next_https, next_http) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => {
+                out.push((rest.to_string(), None));
+                break;
+            }
+        };
+
+        if rel > 0 {
+            out.push((rest[..rel].to_string(), None));
+        }
+
+        let start = cursor + rel;
+        let mut end = start;
+        for (offset, ch) in text[start..].char_indices() {
+            if ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '<' | '>' | '"' | '\'' | '`' | '\u{3000}' | '，' | '。' | '；' | '：' | '！' | '？' | '）' | '】' | '》' | '」' | '』'
+                )
+            {
+                break;
+            }
+            end = start + offset + ch.len_utf8();
+        }
+
+        let mut candidate = &text[start..end];
+        while let Some(last) = candidate.chars().last() {
+            if matches!(last, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+                candidate = &candidate[..candidate.len() - last.len_utf8()];
+            } else {
+                break;
+            }
+        }
+
+        if !candidate.is_empty() && extract_safe_http_domain(candidate).is_some() {
+            out.push((candidate.to_string(), Some(candidate.to_string())));
+            cursor = start + candidate.len();
+        } else {
+            let advance = if rest[rel..].starts_with("https://") {
+                8
+            } else {
+                7
+            };
+            let next_pos = (start + advance).min(bytes.len());
+            out.push((text[start..next_pos].to_string(), None));
+            cursor = next_pos;
+        }
+    }
+
+    out
 }
 
 fn extract_attr(tag_body: &str, attr_name: &str) -> Option<String> {
