@@ -380,9 +380,10 @@ pub fn is_auto_start_enabled() -> bool {
 }
 
 /// Enables or disables Windows login auto-start for the current user (no admin required).
-pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
+pub fn set_auto_start_enabled(enabled: bool, silent: bool) -> Result<()> {
     #[cfg(windows)]
     {
+        use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
         use windows::Win32::System::Registry::{
             HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
             RegOpenKeyExW, RegSetValueExW,
@@ -394,6 +395,13 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
             .collect();
         let val_name: Vec<u16> = "iMail\0".encode_utf16().collect();
         let mut hkey = HKEY::default();
+        let command = if enabled {
+            let exe = std::env::current_exe()?;
+            let args = if silent { " --silent-startup" } else { "" };
+            Some(format!("\"{}\"{args}", exe.display()))
+        } else {
+            None
+        };
 
         unsafe {
             RegOpenKeyExW(
@@ -405,15 +413,17 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
             )
             .ok()?;
 
-            let res = if enabled {
-                let exe = std::env::current_exe()?;
-                let cmd = format!("\"{}\"", exe.display());
+            let res = if let Some(cmd) = command {
                 let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
                 let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
                 RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), 0, REG_SZ, Some(bytes)).ok()
             } else {
-                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
-                Ok(())
+                let status = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+                if status == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    status.ok()
+                }
             };
             let _ = RegCloseKey(hkey);
             res?;
@@ -422,7 +432,7 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        let _ = enabled;
+        let _ = (enabled, silent);
         Ok(())
     }
 }
@@ -665,7 +675,7 @@ pub struct SingleInstanceGuard {
 
 #[cfg(windows)]
 impl SingleInstanceGuard {
-    pub fn acquire(allow_multiple: bool) -> Result<Option<Self>> {
+    pub fn acquire(allow_multiple: bool, wake_existing: bool) -> Result<Option<Self>> {
         if allow_multiple {
             return Ok(None);
         }
@@ -680,7 +690,9 @@ impl SingleInstanceGuard {
             let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()))?;
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = windows::Win32::Foundation::CloseHandle(handle);
-                focus_existing_imail_window();
+                if wake_existing {
+                    focus_existing_imail_window();
+                }
                 return Ok(None);
             }
             Ok(Some(Self { handle }))

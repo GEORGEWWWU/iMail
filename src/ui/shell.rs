@@ -8,9 +8,10 @@ use crate::ui::theme::{Palette, lucide_icon};
 use domain::*;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{ElementExt as BaseElementExt, SelectableText, TextSelection};
+use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{Sizable, Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use mime_reader::{InlineSpan, SafeBlock, TextAlign};
@@ -21,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
-use storage::MailDatabase;
+use storage::{DailyMailCount, MailDatabase};
 use sync_engine::{NewMailNotice, SyncEvent, SyncManager};
 
 const PAGE_SIZE: usize = 50;
@@ -437,8 +438,8 @@ pub struct IMailApp {
     // Add Account & Account Manager modal state
     show_accounts_dialog: bool,
     show_add_dialog: bool,
-    daily_mail_counts: HashMap<chrono::NaiveDate, usize>,
-    heatmap_hovered: Option<(chrono::NaiveDate, usize)>,
+    daily_mail_counts: HashMap<chrono::NaiveDate, DailyMailCount>,
+    heatmap_hovered: Option<chrono::NaiveDate>,
     new_provider: ProviderKind,
     new_auth_kind: AuthKind,
     email_input: Entity<InputState>,
@@ -1227,8 +1228,6 @@ impl IMailApp {
     }
 
     fn reload_all(&mut self) {
-        self.accounts = self.db.list_accounts().unwrap_or_default();
-        self.counts = self.db.counts_overview().unwrap_or((0, 0, 0, 0));
         self.daily_mail_counts = self.db.daily_mail_counts(260).unwrap_or_default();
         self.reload_messages();
     }
@@ -2051,7 +2050,7 @@ impl IMailApp {
             (NavSection::Inbox, IconName::Inbox, s.inbox, inbox_cnt),
             (NavSection::Unread, IconName::Mail, s.unread, unread_cnt),
             (NavSection::Starred, IconName::Star, s.starred, starred_cnt),
-            (NavSection::Archive, IconName::Archive, s.archive, 0),
+            (NavSection::Archive, IconName::Archive, s.archive, all_cnt - inbox_cnt),
             (NavSection::AllMail, IconName::Folder, s.all_mail, all_cnt),
         ];
 
@@ -2250,15 +2249,11 @@ impl IMailApp {
                         use chrono::{Duration as ChronoDuration, Local};
                         let zh = self.settings.locale == Locale::ZhCn;
                         let today = Local::now().date_naive();
-                let today_count = self.daily_mail_counts.get(&today).copied().unwrap_or(0);
+                let today_count = self.mail_count_on(today);
                 let mut max_7d = today_count.max(1);
                 let mut week_count = 0usize;
                 for d in 0..7 {
-                    let c = self
-                        .daily_mail_counts
-                        .get(&(today - ChronoDuration::days(d)))
-                        .copied()
-                        .unwrap_or(0);
+                    let c = self.mail_count_on(today - ChronoDuration::days(d));
                     week_count += c;
                     max_7d = max_7d.max(c);
                 }
@@ -4271,6 +4266,166 @@ impl IMailApp {
             )
     }
 
+    fn mail_count_on(&self, date: chrono::NaiveDate) -> usize {
+        self.daily_mail_counts.get(&date).map_or(0, |day| day.total)
+    }
+
+    fn render_heatmap_tooltip(
+        &self,
+        date: chrono::NaiveDate,
+        p: Palette,
+        window: &Window,
+    ) -> impl IntoElement {
+        let zh = self.settings.locale == Locale::ZhCn;
+        let day = self.daily_mail_counts.get(&date);
+        let total = day.map_or(0, |day| day.total);
+        let date = date.format("%Y-%m-%d");
+        let summary = if zh {
+            format!("{date} · 共 {total} 条邮件")
+        } else {
+            format!("{date} · {total} {}", if total == 1 { "email" } else { "emails" })
+        };
+        let mut rows: Vec<_> = self
+            .accounts
+            .iter()
+            .map(|account| {
+                let count = day
+                    .and_then(|day| day.by_account.get(&account.id))
+                    .copied()
+                    .unwrap_or(0);
+                (account.email.as_str(), count)
+            })
+            .collect();
+        rows.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        rows.truncate(5);
+
+        let width = px(340.0);
+        let height = px(37.0 + 22.0 * rows.len().max(1) as f32);
+        let gap = px(14.0);
+        let margin = px(8.0);
+        let mouse = window.mouse_position();
+        let viewport = window.viewport_size();
+        let x = if mouse.x + gap + width + margin <= viewport.width {
+            mouse.x + gap
+        } else {
+            (mouse.x - gap - width).max(margin)
+        };
+        let y = if mouse.y + gap + height + margin <= viewport.height {
+            mouse.y + gap
+        } else {
+            (mouse.y - gap - height).max(margin)
+        };
+
+        div()
+            .absolute()
+            .left(x)
+            .top(y)
+            .w(width)
+            .px(px(12.0))
+            .py(px(9.0))
+            .rounded(px(9.0))
+            .bg(p.bg_surface)
+            .shadow_md()
+            .text_size(px(12.0))
+            .child(
+                div()
+                    .h(px(19.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(summary),
+            )
+            .when(rows.is_empty(), |el| {
+                el.child(div().h(px(22.0)).text_color(p.text_muted).child(
+                    if zh { "暂无邮箱账号" } else { "No mail accounts" },
+                ))
+            })
+            .children(rows.into_iter().map(|(email, count)| {
+                div()
+                    .h(px(22.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(div().min_w_0().truncate().child(email.to_owned()))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(p.text_secondary)
+                            .child(if zh {
+                                format!("当日 {count} 条邮件")
+                            } else {
+                                format!("{count} {}", if count == 1 { "email" } else { "emails" })
+                            }),
+                    )
+            }))
+    }
+
+    fn update_auto_start(&mut self, enabled: bool, silent: bool, cx: &mut Context<Self>) {
+        let previous = &self.settings;
+        let enabled_changed = enabled != previous.auto_start_enabled;
+        let mode_changed = silent != previous.auto_start_silent;
+        if !enabled_changed && !mode_changed {
+            return;
+        }
+        let registry_changed = enabled_changed || enabled;
+        let mut settings = previous.clone();
+        settings.auto_start_enabled = enabled;
+        settings.auto_start_silent = silent;
+        let result = (|| {
+            if registry_changed {
+                platform_windows::set_auto_start_enabled(enabled, silent)?;
+            }
+            if let Err(error) = self.db.save_settings(&settings) {
+                if registry_changed {
+                    platform_windows::set_auto_start_enabled(
+                        previous.auto_start_enabled,
+                        previous.auto_start_silent,
+                    )?;
+                }
+                return Err(error);
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => self.settings = settings,
+            Err(error) => {
+                let label = if self.settings.locale == Locale::ZhCn {
+                    "开机自启设置失败"
+                } else {
+                    "Could not update startup settings"
+                };
+                self.show_toast(false, format!("{label}: {error}"), cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn render_auto_start_mode(&self, p: Palette, cx: &Context<Self>) -> impl IntoElement {
+        let s = strings(self.settings.locale);
+        let silent = self.settings.auto_start_silent;
+        let selected = if silent { s.startup_silent } else { s.startup_normal };
+        let app = cx.entity().downgrade();
+        Button::new("startup-mode")
+            .small()
+            .label(selected)
+            .child(lucide_icon(IconName::ChevronDown, 12.0, p.text_secondary))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                [(false, s.startup_normal), (true, s.startup_silent)]
+                    .into_iter()
+                    .fold(menu, |menu, (mode, label)| {
+                        let app = app.clone();
+                        menu.item(
+                            PopupMenuItem::new(label)
+                                .checked(mode == silent)
+                                .on_click(move |_, _, cx| {
+                                    let _ = app.update(cx, |this, cx| {
+                                        this.update_auto_start(this.settings.auto_start_enabled, mode, cx);
+                                    });
+                                }),
+                        )
+                    })
+            })
+    }
+
     /// Streamlined modern settings: GitHub-style mail heatmap & stats, Account Manager entry,
     /// core runtime preferences, and persistent storage maintenance.
     fn render_settings(&self, p: Palette, is_dark: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4281,11 +4436,11 @@ impl IMailApp {
         let settings_scrollbar = self.settings_scroll.render_thin_scrollbar(is_dark);
 
         let today = Local::now().date_naive();
-        let today_count = self.daily_mail_counts.get(&today).copied().unwrap_or(0);
+        let today_count = self.mail_count_on(today);
         let week_count: usize = (0..7)
             .map(|d| {
                 let day = today - ChronoDuration::days(d);
-                self.daily_mail_counts.get(&day).copied().unwrap_or(0)
+                self.mail_count_on(day)
             })
             .sum();
         let enabled_accounts = self.accounts.iter().filter(|a| a.enabled).count();
@@ -4326,21 +4481,10 @@ impl IMailApp {
             }
         };
 
-        let hover_summary = match self.heatmap_hovered {
-            Some((d, cnt)) => {
-                if zh {
-                    format!("{} · 收到 {} 封邮件", d.format("%Y-%m-%d"), cnt)
-                } else {
-                    format!("{} · {} emails", d.format("%Y-%m-%d"), cnt)
-                }
-            }
-            None => {
-                if zh {
-                    format!("{} · 今日收到 {} 封邮件", today.format("%Y-%m-%d"), today_count)
-                } else {
-                    format!("{} · {today_count} today", today.format("%Y-%m-%d"))
-                }
-            }
+        let today_summary = if zh {
+            format!("{} · 今日收到 {} 封邮件", today.format("%Y-%m-%d"), today_count)
+        } else {
+            format!("{} · {today_count} today", today.format("%Y-%m-%d"))
         };
 
         let interval_options: [(u64, &str); 4] = if zh {
@@ -4537,7 +4681,7 @@ impl IMailApp {
                                                         div()
                                                             .text_size(px(11.5))
                                                             .text_color(p.text_muted)
-                                                            .child(hover_summary),
+                                                            .child(today_summary),
                                                     ),
                                             )
                                             // Month headers row
@@ -4595,15 +4739,8 @@ impl IMailApp {
                                                     )
                                                     .child(
                                                         div()
-                                                            .id("heatmap-cells-grid")
                                                             .flex()
                                                             .gap(px(3.0))
-                                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                                                                if !*hovered && this.heatmap_hovered.is_some() {
-                                                                    this.heatmap_hovered = None;
-                                                                    cx.notify();
-                                                                }
-                                                            }))
                                                             .children((0..HEATMAP_WEEKS).map(|w| {
                                                                 div()
                                                                     .flex()
@@ -4618,12 +4755,7 @@ impl IMailApp {
                                                                                 .size(px(12.0))
                                                                                 .into_any_element();
                                                                         }
-                                                                        let cnt = self
-                                                                            .daily_mail_counts
-                                                                            .get(&date)
-                                                                            .copied()
-                                                                            .unwrap_or(0);
-                                                                        let color = heat_color(cnt);
+                                                                        let color = heat_color(self.mail_count_on(date));
                                                                         div()
                                                                             .id(SharedString::from(format!("hm-{w}-{d}")))
                                                                             .size(px(12.0))
@@ -4631,12 +4763,16 @@ impl IMailApp {
                                                                             .bg(color)
                                                                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                                                                 if *hovered {
-                                                                                    this.heatmap_hovered = Some((date, cnt));
+                                                                                    this.heatmap_hovered = Some(date);
                                                                                     cx.notify();
-                                                                                } else if this.heatmap_hovered.map(|(hd, _)| hd) == Some(date) {
+                                                                                } else if this.heatmap_hovered == Some(date) {
                                                                                     this.heatmap_hovered = None;
                                                                                     cx.notify();
                                                                                 }
+                                                                            }))
+                                                                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                                                                                this.heatmap_hovered = Some(date);
+                                                                                cx.notify();
                                                                             }))
                                                                             .into_any_element()
                                                                     }))
@@ -4742,24 +4878,25 @@ impl IMailApp {
                                                             .child(s.auto_start_label),
                                                     )
                                                     .child(
-                                                        Self::render_flat_switch(
-                                                            "toggle-autostart",
-                                                            self.settings.auto_start_enabled,
-                                                            p,
-                                                        )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            let next = !this.settings.auto_start_enabled;
-                                                            match platform_windows::set_auto_start_enabled(next) {
-                                                                Ok(_) => {
-                                                                    this.settings.auto_start_enabled = next;
-                                                                    let _ = this.db.save_settings(&this.settings);
-                                                                }
-                                                                Err(e) => {
-                                                                    this.show_toast(false, format!("开机自启设置失败: {e}"), cx);
-                                                                }
-                                                            }
-                                                            cx.notify();
-                                                        })),
+                                                        div()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(10.0))
+                                                            .child(self.render_auto_start_mode(p, cx))
+                                                            .child(
+                                                                Self::render_flat_switch(
+                                                                    "toggle-autostart",
+                                                                    self.settings.auto_start_enabled,
+                                                                    p,
+                                                                )
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.update_auto_start(
+                                                                        !this.settings.auto_start_enabled,
+                                                                        this.settings.auto_start_silent,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                            ),
                                                     ),
                                             )
                                             // Tray on close
@@ -5932,6 +6069,9 @@ impl IMailApp {
                                                 this.sync_manager.set_poll_interval_secs(this.settings.default_poll_interval_secs);
                                                 this.settings.auto_start_enabled =
                                                     platform_windows::is_auto_start_enabled();
+                                                if this.settings.auto_start_enabled {
+                                                    let _ = platform_windows::set_auto_start_enabled(true, false);
+                                                }
                                                 this.minimize_to_tray_flag.store(
                                                     this.settings.minimize_to_tray_on_close,
                                                     Ordering::Relaxed,
@@ -7017,6 +7157,13 @@ impl Render for IMailApp {
         let vp_width: f32 = window.viewport_size().width.into();
         let compact = vp_width < 1080.0;
         let collapsed = self.sidebar_collapsed;
+        if self.nav != NavSection::Settings
+            || self.show_accounts_dialog
+            || self.show_add_dialog
+            || self.confirm_modal.is_some()
+        {
+            self.heatmap_hovered = None;
+        }
 
         // Smooth GPU Cross-Fade + Slide (叠化 + 位移) transition for the sidebar!
         // IMPORTANT: Outer clip container animates ONLY width (0..SIDEBAR_WIDTH) & opacity (never negative ml!),
@@ -7177,6 +7324,9 @@ impl Render for IMailApp {
             })
             .when_some(self.reader_context_menu.clone(), |el, menu| {
                 el.child(self.render_reader_context_menu(&menu, p, is_dark, window, cx))
+            })
+            .when_some(self.heatmap_hovered, |el, date| {
+                el.child(self.render_heatmap_tooltip(date, p, window))
             })
             .when(self.show_accounts_dialog, |el| {
                 el.child(self.render_accounts_dialog(p, cx))

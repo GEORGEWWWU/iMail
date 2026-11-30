@@ -58,6 +58,7 @@ struct LaunchArgs {
     view: Option<String>,
     open_msg_id: Option<String>,
     allow_multi: bool,
+    silent_startup: bool,
 }
 
 fn parse_args() -> LaunchArgs {
@@ -68,6 +69,7 @@ fn parse_args() -> LaunchArgs {
         view: None,
         open_msg_id: None,
         allow_multi: false,
+        silent_startup: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -103,6 +105,9 @@ fn parse_args() -> LaunchArgs {
             "--allow-multi" => {
                 args.allow_multi = true;
             }
+            "--silent-startup" => {
+                args.silent_startup = true;
+            }
             other if other.starts_with("imail://") => {
                 args.open_msg_id = platform_windows::parse_open_msg_id_from_url(other);
             }
@@ -123,6 +128,7 @@ fn extract_win32_hwnd(window: &Window) -> Option<isize> {
 
 fn main() {
     let launch = parse_args();
+    let silent_startup = launch.silent_startup && launch.open_msg_id.is_none();
 
     let data_dir = platform_windows::resolve_persistent_data_dir()
         .expect("Failed to initialize persistent data directory");
@@ -139,10 +145,13 @@ fn main() {
     }
 
     #[cfg(windows)]
-    let _single_instance = match platform_windows::SingleInstanceGuard::acquire(launch.allow_multi) {
+    let _single_instance = match platform_windows::SingleInstanceGuard::acquire(
+        launch.allow_multi,
+        !silent_startup,
+    ) {
         Ok(Some(g)) => Some(g),
         Ok(None) if !launch.allow_multi => {
-            info!("iMail is already running; forwarded open request and restored existing window.");
+            info!("iMail is already running.");
             return;
         }
         _ => None,
@@ -181,6 +190,7 @@ fn main() {
     let tray = platform_windows::SystemTrayHandle::create().ok().map(Arc::new);
     #[cfg(not(windows))]
     let tray: Option<Arc<()>> = None;
+    let start_hidden = silent_startup && tray.is_some();
 
     let sync_for_shutdown = sync_manager.clone();
 
@@ -206,6 +216,8 @@ fn main() {
                 cx.open_window(
                     WindowOptions {
                         window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        show: !start_hidden,
+                        focus: !start_hidden,
                         window_min_size: Some(size(px(900.0), px(620.0))),
                         titlebar: Some(TitlebarOptions {
                             title: None,
@@ -236,6 +248,17 @@ fn main() {
                         });
 
                         let view = cx.new(|cx| {
+                            if start_hidden {
+                                // The first native tray restore must apply GPUI's saved window placement.
+                                let mut initial_restore = true;
+                                cx.observe_window_activation(window, move |_, window, _| {
+                                    if initial_restore && window.is_window_active() {
+                                        initial_restore = false;
+                                        window.activate_window();
+                                    }
+                                })
+                                .detach();
+                            }
                             IMailApp::new(
                                 db_clone,
                                 creds_clone,

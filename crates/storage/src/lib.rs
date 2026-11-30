@@ -1,9 +1,16 @@
 use anyhow::{Context, Result};
-use chrono::{TimeZone, Utc};
+use chrono::{NaiveDate, TimeZone, Utc};
 use domain::*;
 use rusqlite::{Connection, OptionalExtension, params};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+#[derive(Default)]
+pub struct DailyMailCount {
+    pub total: usize,
+    pub by_account: HashMap<String, usize>,
+}
 
 /// Thread-safe SQLite + FTS5 local cache repository.
 /// Always stored inside the portable non-C: `data/` directory.
@@ -658,28 +665,38 @@ impl MailDatabase {
 
     pub fn counts_overview(&self) -> Result<(usize, usize, usize, usize)> {
         let conn = self.conn.lock().unwrap();
-        let inbox: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE is_archived = 0", [], |r| r.get(0))?;
-        let unread: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE is_read = 0 AND is_archived = 0", [], |r| r.get(0))?;
-        let starred: i64 = conn.query_row("SELECT COUNT(*) FROM messages WHERE is_starred = 1", [], |r| r.get(0))?;
-        let all: i64 = conn.query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))?;
-        Ok((inbox as usize, unread as usize, starred as usize, all as usize))
+        Ok(conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM messages WHERE is_archived = 0),
+                    (SELECT COUNT(*) FROM messages WHERE is_read = 0 AND is_archived = 0),
+                    (SELECT COUNT(*) FROM messages WHERE is_starred = 1),
+                    (SELECT COUNT(*) FROM messages)",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)? as usize,
+                    row.get::<_, i64>(1)? as usize,
+                    row.get::<_, i64>(2)? as usize,
+                    row.get::<_, i64>(3)? as usize,
+                ))
+            },
+        )?)
     }
 
-    /// Aggregates received email counts grouped by local calendar date for the past `days` days.
-    pub fn daily_mail_counts(
-        &self,
-        days: i64,
-    ) -> Result<std::collections::HashMap<chrono::NaiveDate, usize>> {
+    /// Aggregates received email counts by local calendar date and account.
+    pub fn daily_mail_counts(&self, days: i64) -> Result<HashMap<NaiveDate, DailyMailCount>> {
         use chrono::{Duration, Local, TimeZone};
         let cutoff = (Local::now() - Duration::days(days.max(1) + 2)).timestamp();
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT date_ts FROM messages WHERE date_ts >= ?1")?;
+        let mut stmt = conn.prepare("SELECT date_ts, account_id FROM messages WHERE date_ts >= ?1")?;
         let mut rows = stmt.query(params![cutoff])?;
-        let mut counts = std::collections::HashMap::new();
+        let mut counts: HashMap<_, DailyMailCount> = HashMap::new();
         while let Some(row) = rows.next()? {
             let ts: i64 = row.get(0)?;
             if let Some(dt) = Local.timestamp_opt(ts, 0).single() {
-                *counts.entry(dt.date_naive()).or_insert(0) += 1;
+                let account_id: String = row.get(1)?;
+                let day = counts.entry(dt.date_naive()).or_default();
+                day.total += 1;
+                *day.by_account.entry(account_id).or_default() += 1;
             }
         }
         Ok(counts)
@@ -832,6 +849,20 @@ mod tests {
         db.upsert_message(&server_seen).unwrap();
         let loaded2 = db.get_message_detail("t-msg-1").unwrap().unwrap();
         assert!(!loaded2.summary.is_read, "local unread state must not be reset on resync");
+
+        assert_eq!(db.counts_overview().unwrap(), (1, 1, 0, 1));
+        db.set_archived("t-msg-1", true).unwrap();
+        assert_eq!(db.counts_overview().unwrap(), (0, 0, 0, 1));
+        let date = chrono::Local
+            .timestamp_opt(detail.summary.date_ts, 0)
+            .single()
+            .unwrap()
+            .date_naive();
+        let counts = db.daily_mail_counts(7).unwrap();
+        assert_eq!(counts[&date].total, 1);
+        assert_eq!(counts[&date].by_account[&acc.id], 1);
+        db.set_archived("t-msg-1", false).unwrap();
+        assert_eq!(db.counts_overview().unwrap(), (1, 1, 0, 1));
 
         // Verify clear_mail_cache keeps accounts intact!
         db.clear_mail_cache().unwrap();

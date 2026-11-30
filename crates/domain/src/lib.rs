@@ -319,6 +319,8 @@ pub struct AppSettings {
     pub max_body_cache_mb: u32,
     pub auto_start_enabled: bool,
     #[serde(default)]
+    pub auto_start_silent: bool,
+    #[serde(default)]
     pub sidebar_collapsed: bool,
     #[serde(default = "default_true")]
     pub notification_sound_enabled: bool,
@@ -343,6 +345,7 @@ impl Default for AppSettings {
             default_poll_interval_secs: 30,
             max_body_cache_mb: 128,
             auto_start_enabled: false,
+            auto_start_silent: false,
             sidebar_collapsed: false,
             notification_sound_enabled: true,
             notification_sound_volume: 50,
