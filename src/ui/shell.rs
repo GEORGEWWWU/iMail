@@ -12,6 +12,7 @@ use gpui_kit::base::{ElementExt as BaseElementExt, SelectableText, TextSelection
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Sizable, Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -2157,6 +2158,7 @@ impl IMailApp {
                                 let pinned = pins.contains_key(account.id.as_str());
                                 let app = cx.weak_entity();
                                 let email = account.email.clone();
+                                let tooltip_email = SharedString::from(email.clone());
                                 let account_id = account.id.clone();
                                 let filter_id = account_id.clone();
                                 let pin_label = if pinned { s.unpin_sidebar_account } else { s.pin_sidebar_account };
@@ -2219,6 +2221,12 @@ impl IMailApp {
                                             cx.notify();
                                         }
                                     }))
+                                    .tooltip(move |window, cx| {
+                                        Tooltip::new(tooltip_email.clone())
+                                            .max_w(px(460.0))
+                                            .build(window, cx)
+                                    })
+                                    .tooltip_show_delay(Duration::from_millis(250))
                                     .context_menu(move |menu, _, _| {
                                         let copy_app = app.clone();
                                         let pin_app = app.clone();
