@@ -1,0 +1,24 @@
+package com.imail.app;
+
+import android.app.*;
+import android.content.Intent;
+import android.os.IBinder;
+import org.json.JSONArray;
+import static com.imail.app.Engine.*;
+
+public final class SyncService extends Service {
+    @Override public int onStartCommand(Intent intent, int flags, int id) {
+        channels();
+        startForeground(1, notification(SERVICE_CHANNEL)
+            .setSmallIcon(R.drawable.ic_mail).setContentTitle("iMail")
+            .setContentText(t("正在后台接收邮件", "Receiving mail in the background"))
+            .setContentIntent(openMail("")).setOngoing(true).setShowWhen(false).build());
+        if (startupError == null) rpc(COMMANDS, "resume", object(), (result, error) -> {
+            if (error != null) stopSelf();
+        });
+        else stopSelf();
+        return START_STICKY;
+    }
+
+    @Override public IBinder onBind(Intent intent) { return null; }
+}

@@ -16,3 +16,6 @@ windows = { version = "0.58", features = [
     "Win32_Security_Credentials",
     "Win32_Security_Cryptography",
 ] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+tempfile = "3"

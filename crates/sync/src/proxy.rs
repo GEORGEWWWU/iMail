@@ -215,6 +215,7 @@ fn resolve_proxy_for_host(target_host: &str) -> Option<ProxyEndpoint> {
     }
 
     // 2. Fall back to Windows System Proxy (HKCU\...\Internet Settings)
+    #[cfg(windows)]
     if let Some(sys) = platform_windows::read_windows_system_proxy() {
         if host_matches_bypass(target_host, &sys.bypass) {
             return None;

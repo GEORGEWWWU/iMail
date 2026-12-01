@@ -1,0 +1,23 @@
+[package]
+name = "imail_android"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+domain = { path = "../../crates/domain" }
+jni = "0.21"
+mime_reader = { path = "../../crates/mime_reader" }
+providers = { path = "../../crates/providers" }
+security = { path = "../../crates/security" }
+serde.workspace = true
+serde_json.workspace = true
+storage = { path = "../../crates/storage" }
+sync_engine = { path = "../../crates/sync", package = "sync" }
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true

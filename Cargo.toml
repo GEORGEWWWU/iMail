@@ -8,6 +8,7 @@ members = [
     "crates/providers",
     "crates/sync",
     "crates/platform_windows",
+    "android/native",
 ]
 resolver = "2"
 

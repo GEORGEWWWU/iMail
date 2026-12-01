@@ -72,6 +72,20 @@
 
 ---
 
+## 安卓版
+
+`dist/iMail-Android-universal.apk` 支持 Android 6.0（API 23）及以上的 ARM 手机，包含 arm64-v8a 和 armeabi-v7a。安卓端使用原生界面及 Android Keystore，邮件同步、搜索和安全阅读复用 Rust 核心。Gmail 使用应用专用密码，Outlook 使用系统浏览器进行 Microsoft 授权。
+
+需要 JDK 17、Android SDK 36、Build Tools 36.0.0、NDK r27c 和 Rust Android 目标。在 PowerShell 中运行：
+
+```powershell
+rustup target add aarch64-linux-android armv7-linux-androideabi
+pwsh -File scripts/build-android.ps1 -Sdk "I:/AndroidDev/sdk" -Jdk "I:/AndroidDev/jdk/jdk-17"
+```
+
+签名密钥由构建脚本保存在 Cargo 工具目录。发布覆盖更新时继续使用同一密钥，或通过 `-Keystore` 和 `IMAIL_ANDROID_KEYSTORE_PASSWORD` 指定已有签名。
+
+---
 ## 从源码构建
 
 需要 Windows 10/11 x64、Rust stable 与 MSVC Build Tools：

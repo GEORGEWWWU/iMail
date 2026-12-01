@@ -1,4 +1,8 @@
 use serde::Deserialize;
+#[cfg(windows)]
+use platform_windows::update::HttpBody;
+#[cfg(target_os = "android")]
+use crate::platform::HttpBody;
 use std::net::IpAddr;
 use std::time::Instant;
 use url::Url;
@@ -320,7 +324,7 @@ fn check_alidns(host: &str) -> Option<AliDnsOutcome> {
     ))
     .ok()?;
     let (status, bytes) =
-        platform_windows::update::HttpBody::request_bytes("GET", &url, &[], None, 2200, 16_384)
+        HttpBody::request_bytes("GET", &url, &[], None, 2200, 16_384)
             .ok()?;
     if status != 200 {
         return None;
@@ -358,7 +362,7 @@ fn check_cloudflare_security_dns(host: &str) -> Option<LinkCheckItem> {
         "https://security.cloudflare-dns.com/dns-query?name={host}&type=A"
     ))
     .ok()?;
-    let (status, bytes) = platform_windows::update::HttpBody::request_bytes(
+    let (status, bytes) = HttpBody::request_bytes(
         "GET",
         &url,
         &[("Accept", "application/dns-json")],
@@ -409,7 +413,7 @@ fn check_urlhaus(raw_url: &str) -> Option<LinkCheckItem> {
     let encoded: String = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("url", raw_url)
         .finish();
-    let (status, bytes) = platform_windows::update::HttpBody::request_bytes(
+    let (status, bytes) = HttpBody::request_bytes(
         "POST",
         &api,
         &[("Content-Type", "application/x-www-form-urlencoded")],

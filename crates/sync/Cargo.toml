@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 domain = { path = "../domain" }
 mime_reader = { path = "../mime_reader" }
-platform_windows = { path = "../platform_windows" }
 providers = { path = "../providers" }
 security = { path = "../security" }
 storage = { path = "../storage" }
@@ -28,3 +27,6 @@ thiserror.workspace = true
 url.workspace = true
 uuid.workspace = true
 webpki-roots = "0.26"
+
+[target.'cfg(windows)'.dependencies]
+platform_windows = { path = "../platform_windows" }

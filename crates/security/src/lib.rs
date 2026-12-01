@@ -1,4 +1,7 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(windows)]
+use anyhow::Context;
+#[cfg(windows)]
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -17,23 +20,49 @@ pub struct StoredSecret {
 
 /// Manages encrypted credentials using Windows Credential Manager first,
 /// with DPAPI-encrypted local fallback in the portable data directory (never C:).
+#[cfg(target_os = "android")]
+type VaultCipher = fn(&str, &[u8], bool) -> Result<Vec<u8>>;
+
 pub struct CredentialStore {
+    #[cfg(target_os = "android")]
+    cipher: Option<VaultCipher>,
     fallback_dir: PathBuf,
 }
 
 impl CredentialStore {
     pub fn new(portable_data_dir: impl AsRef<Path>) -> Self {
         Self {
+            #[cfg(target_os = "android")]
+            cipher: None,
             fallback_dir: portable_data_dir.as_ref().join("vault"),
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn with_android_keystore(data_dir: impl AsRef<Path>, cipher: VaultCipher) -> Self {
+        Self { cipher: Some(cipher), ..Self::new(data_dir) }
+    }
+
+    #[cfg(windows)]
     fn target_name(cred_ref: &str) -> String {
         format!("iMail:{cred_ref}")
     }
 
     pub fn save(&self, cred_ref: &str, secret: &StoredSecret) -> Result<()> {
         let payload = serde_json::to_vec(secret)?;
+        #[cfg(target_os = "android")]
+        {
+            let cipher = self.cipher.ok_or_else(|| anyhow::anyhow!("Android Keystore unavailable"))?;
+            let encrypted = cipher(cred_ref, &payload, true)?;
+            std::fs::create_dir_all(&self.fallback_dir)?;
+            let path = self.vault_path(cred_ref);
+            let mut tmp = tempfile::NamedTempFile::new_in(&self.fallback_dir)?;
+            use std::io::Write;
+            tmp.write_all(&encrypted)?;
+            tmp.as_file().sync_all()?;
+            tmp.persist(path)?;
+            return Ok(());
+        }
         #[cfg(windows)]
         {
             if write_windows_credential(&Self::target_name(cred_ref), &secret.username, &payload).is_ok() {
@@ -46,7 +75,7 @@ impl CredentialStore {
             std::fs::write(path, base64::engine::general_purpose::STANDARD.encode(encrypted))?;
             return Ok(());
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "android")))]
         {
             let _ = payload;
             anyhow::bail!("Credential store is only implemented for Windows")
@@ -54,6 +83,17 @@ impl CredentialStore {
     }
 
     pub fn load(&self, cred_ref: &str) -> Result<Option<StoredSecret>> {
+        #[cfg(target_os = "android")]
+        {
+            let encrypted = match std::fs::read(self.vault_path(cred_ref)) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+            let cipher = self.cipher.ok_or_else(|| anyhow::anyhow!("Android Keystore unavailable"))?;
+            let bytes = cipher(cred_ref, &encrypted, false)?;
+            return Ok(Some(serde_json::from_slice(&bytes)?));
+        }
         #[cfg(windows)]
         {
             if let Ok(Some(bytes)) = read_windows_credential(&Self::target_name(cred_ref)) {
@@ -70,7 +110,7 @@ impl CredentialStore {
             }
             Ok(None)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "android")))]
         {
             let _ = cred_ref;
             Ok(None)
@@ -94,7 +134,8 @@ impl CredentialStore {
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
-        self.fallback_dir.join(format!("{safe}.dpapi"))
+        let extension = if cfg!(target_os = "android") { "keystore" } else { "dpapi" };
+        self.fallback_dir.join(format!("{safe}.{extension}"))
     }
 }
 

@@ -31,6 +31,7 @@ struct TokenEndpointResponse {
 
 /// One-click Microsoft Account sign-in for Outlook / Hotmail / Live / Microsoft 365
 /// using iMail's built-in Microsoft Entra ID Public Client (PKCE, zero client secret).
+#[cfg(windows)]
 pub async fn run_microsoft_account_login() -> Result<OAuthTokenResult> {
     run_oauth_pkce_flow(
         ProviderKind::Outlook,
@@ -45,10 +46,20 @@ pub async fn run_microsoft_account_login() -> Result<OAuthTokenResult> {
 /// 2. Opens the provider's official OAuth sign-in page in the system browser
 /// 3. Receives `?code=...&state=...` and validates CSRF state (ignoring stray `/favicon.ico` hits)
 /// 4. Exchanges the authorization code at the provider's official `/token` endpoint (via system proxy if enabled)
+#[cfg(windows)]
 pub async fn run_oauth_pkce_flow(
     kind: ProviderKind,
     client_id: &str,
     client_secret: Option<&str>,
+) -> Result<OAuthTokenResult> {
+    run_oauth_pkce_flow_with_browser(kind, client_id, client_secret, platform_windows::open_external_url).await
+}
+
+pub async fn run_oauth_pkce_flow_with_browser(
+    kind: ProviderKind,
+    client_id: &str,
+    client_secret: Option<&str>,
+    open_browser: impl FnOnce(&str) -> Result<()>,
 ) -> Result<OAuthTokenResult> {
     let client_id = client_id.trim();
     if client_id.is_empty() {
@@ -72,7 +83,7 @@ pub async fn run_oauth_pkce_flow(
     let auth_url = providers::build_oauth_authorize_url(kind, client_id, port, &pkce)
         .ok_or_else(|| anyhow::anyhow!("当前服务商不支持 OAuth 2.0 授权"))?;
 
-    platform_windows::open_external_url(&auth_url)
+    open_browser(&auth_url)
         .context("无法在默认浏览器打开授权登录页")?;
 
     let code = wait_for_loopback_code(listener_v4, listener_v6, &pkce.state).await?;
