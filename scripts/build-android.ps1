@@ -34,14 +34,15 @@ $raw = Join-Path $resources "raw"
 $version = [regex]::Match((Get-Content "$root/Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
 $versionParts = $version.Split('.')
 $versionCode = 10000 * [int]$versionParts[0] + 100 * [int]$versionParts[1] + [int]$versionParts[2]
-New-Item -ItemType Directory -Force $work,$dist,$classes,$zipRoot,$raw,"$resources/drawable-nodpi","$resources/values" | Out-Null
+New-Item -ItemType Directory -Force $work,$dist,$classes,$zipRoot,$raw,"$resources/drawable-nodpi","$resources/values","$resources/drawable-anydpi-v26" | Out-Null
 Get-ChildItem $classes -Filter "*.class" -Recurse | Remove-Item
-foreach ($directory in @("$resources/drawable-nodpi", "$resources/values", $raw)) {
+foreach ($directory in @("$resources/drawable-nodpi", "$resources/drawable-anydpi-v26", "$resources/values", $raw)) {
     Get-ChildItem -LiteralPath $directory -File | Remove-Item
 }
 Copy-Item "$root/assets/imail-icon-256.png" "$resources/drawable-nodpi/imail.png" -Force
 Copy-Item "$source/res/values/*.xml" "$resources/values/" -Force
 Copy-Item "$source/res/drawable-nodpi/*.xml" "$resources/drawable-nodpi/" -Force
+Copy-Item "$source/res/drawable-anydpi-v26/*.xml" "$resources/drawable-anydpi-v26/" -Force
 foreach ($icon in Get-ChildItem "$root/assets/providers/*.svg") {
     [xml]$svg = Get-Content $icon.FullName -Raw
     $path = $svg.SelectSingleNode('//*[local-name()="path"]').GetAttribute("d")
