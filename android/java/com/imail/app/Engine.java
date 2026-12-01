@@ -26,6 +26,7 @@ public final class Engine extends Application {
     static final Handler MAIN = new Handler(Looper.getMainLooper());
     static final ExecutorService WORK = Executors.newFixedThreadPool(4);
     static final ExecutorService COMMANDS = Executors.newSingleThreadExecutor();
+    static final ExecutorService READER = Executors.newSingleThreadExecutor();
     static final String MAIL_CHANNEL = "new-mail";
     static final String SERVICE_CHANNEL = "mail-sync";
     static final String[] SOUNDS = {"gmail", "outlook", "apple_mail", "teams", "google_pizzicato", "system"};

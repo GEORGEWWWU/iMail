@@ -29,16 +29,16 @@ final class Reader {
         ui.base();
         Reader reader = new Reader(ui, id);
         ui.toolbar(t("邮件", "Message"), ui::onBackPressed, null);
-        if (markRead) rpc(COMMANDS, "read", object("id", id, "enabled", true), (value, error) -> {
-            if (error == null) ui.refresh(false);
-        });
-        rpc(COMMANDS, "detail", object("id", id), (value, error) -> {
+        rpc(READER, "detail", object("id", id), (value, error) -> {
             if (!reader.active()) return;
             if (error != null) {
                 TextView problem = ui.label(t("无法打开邮件", "Unable to open message") + "\n" + error, 15, ui.muted);
                 ui.pad(problem, 24, 25, 24, 12);
                 ui.root.addView(problem);
             } else reader.render((JSONObject) value);
+        });
+        if (markRead) rpc(COMMANDS, "read", object("id", id, "enabled", true), (value, error) -> {
+            if (error == null) ui.refresh(false);
         });
     }
 
@@ -326,43 +326,46 @@ final class Reader {
             });
         target.addView(placeholder);
         if (!loadImages) return;
-        rpc(WORK, "image", object("url", url), (value, error) -> {
-            if (!active() || error != null || placeholder.getParent() != target) return;
-            int available = target.getWidth() - target.getPaddingLeft() - target.getPaddingRight();
-            if (available < ui.dp(10)) available = ui.root.getWidth() - ui.dp(62);
-            int width = length(obj(block, "width"), available, available);
-            int max = length(obj(block, "max"), available, available);
-            final int limit = Math.min(width, max);
-            WORK.execute(() -> {
-                String path = value.toString();
-                BitmapFactory.Options options = new BitmapFactory.Options();
-                options.inJustDecodeBounds = true;
-                BitmapFactory.decodeFile(path, options);
-                if (options.outWidth < 1 || options.outHeight < 1) return;
-                options.inSampleSize = 1;
-                while (options.outWidth / options.inSampleSize > Math.max(limit * 2, 800)
-                    || options.outHeight / options.inSampleSize > 2400) options.inSampleSize *= 2;
-                options.inJustDecodeBounds = false;
-                Bitmap bitmap = BitmapFactory.decodeFile(path, options);
-                if (bitmap == null) return;
-                MAIN.post(() -> {
-                    if (!active() || placeholder.getParent() != target) return;
-                    ImageView image = new ImageView(ui);
-                    image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    image.setAdjustViewBounds(true);
-                    image.setImageBitmap(bitmap);
-                    image.setContentDescription(alt);
-                    if (!href.isEmpty()) image.setOnClickListener(v -> inspect(href));
-                    float radius = (float) block.optDouble("radius", 5);
-                    if (radius > 0) {
-                        image.setBackground(ui.round(ui.surface, Math.min(radius, 20)));
-                        image.setClipToOutline(true);
-                    }
-                    int i = target.indexOfChild(placeholder);
-                    target.removeViewAt(i);
-                    LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(limit, -2);
-                    p.gravity = alignment(str(block, "align"));
-                    target.addView(image, i, p);
+        MAIN.post(() -> {
+            if (!active() || placeholder.getParent() != target) return;
+            rpc(WORK, "image", object("url", url), (value, error) -> {
+                if (!active() || error != null || placeholder.getParent() != target) return;
+                int available = target.getWidth() - target.getPaddingLeft() - target.getPaddingRight();
+                if (available < ui.dp(10)) available = ui.root.getWidth() - ui.dp(62);
+                int width = length(obj(block, "width"), available, available);
+                int max = length(obj(block, "max"), available, available);
+                final int limit = Math.min(width, max);
+                WORK.execute(() -> {
+                    String path = value.toString();
+                    BitmapFactory.Options options = new BitmapFactory.Options();
+                    options.inJustDecodeBounds = true;
+                    BitmapFactory.decodeFile(path, options);
+                    if (options.outWidth < 1 || options.outHeight < 1) return;
+                    options.inSampleSize = 1;
+                    while (options.outWidth / options.inSampleSize > Math.max(limit * 2, 800)
+                        || options.outHeight / options.inSampleSize > 2400) options.inSampleSize *= 2;
+                    options.inJustDecodeBounds = false;
+                    Bitmap bitmap = BitmapFactory.decodeFile(path, options);
+                    if (bitmap == null) return;
+                    MAIN.post(() -> {
+                        if (!active() || placeholder.getParent() != target) return;
+                        ImageView image = new ImageView(ui);
+                        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        image.setAdjustViewBounds(true);
+                        image.setImageBitmap(bitmap);
+                        image.setContentDescription(alt);
+                        if (!href.isEmpty()) image.setOnClickListener(v -> inspect(href));
+                        float radius = (float) block.optDouble("radius", 5);
+                        if (radius > 0) {
+                            image.setBackground(ui.round(ui.surface, Math.min(radius, 20)));
+                            image.setClipToOutline(true);
+                        }
+                        int i = target.indexOfChild(placeholder);
+                        target.removeViewAt(i);
+                        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(limit, -2);
+                        p.gravity = alignment(str(block, "align"));
+                        target.addView(image, i, p);
+                    });
                 });
             });
         });
