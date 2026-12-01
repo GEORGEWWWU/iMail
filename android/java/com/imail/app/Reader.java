@@ -130,18 +130,134 @@ final class Reader {
         JSONArray files = array(detail, "attachments");
         if (files.length() > 0) {
             ui.gap(content, 14);
-            TextView attachments = ui.label(t("附件", "Attachments"), 15, ui.ink);
+            TextView attachments = ui.label(t("附件", "Attachments") + " (" + files.length() + ")", 15, ui.ink);
             ui.bold(attachments);
             content.addView(attachments);
             for (int i = 0; i < files.length(); i++) {
                 JSONObject file = item(files, i);
                 ui.gap(content, 6);
+                String attId = str(file, "id");
+                String filename = str(file, "filename");
+                String mime = str(file, "mime_type");
                 String size = android.text.format.Formatter.formatShortFileSize(ui, file.optLong("size_bytes"));
-                TextView tile = selectable(str(file, "filename") + "   ·   " + size, 14, ui.ink);
-                tile.setBackground(ui.round(ui.surface, 14));
-                ui.pad(tile, 13, 11, 13, 11);
+                LinearLayout tile = ui.row();
+                tile.setBackground(ui.round(ui.surface, 12));
+                ui.pad(tile, 12, 10, 12, 10);
+                ImageView clip = new ImageView(ui);
+                clip.setImageResource(R.drawable.lucide_paperclip);
+                clip.setColorFilter(ui.muted, PorterDuff.Mode.SRC_IN);
+                tile.addView(clip, new LinearLayout.LayoutParams(ui.dp(16), ui.dp(16)));
+                ui.hgap(tile, 8);
+                LinearLayout info = ui.column();
+                TextView nameView = ui.label(filename, 14, ui.ink);
+                ui.bold(nameView);
+                info.addView(nameView);
+                info.addView(ui.label(size, 12, ui.muted));
+                tile.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+                TextView hint = ui.label(t("查看 / 下载", "Open / Save"), 12, ui.accent);
+                tile.addView(hint);
+                tile.setOnClickListener(v -> attachmentActions(attId, filename, mime));
                 content.addView(tile);
             }
+        }
+    }
+
+    private void attachmentActions(String attId, String filename, String mime) {
+        LinearLayout actions = ui.column();
+        ui.pad(actions, 10, 10, 10, 10);
+        TextView head = ui.label(filename, 14, ui.ink);
+        ui.bold(head);
+        ui.pad(head, 8, 4, 8, 8);
+        actions.addView(head);
+        FlatControls.Overlay sheet = ui.sheet(actions);
+        actions.addView(ui.option(t("查看 / 打开附件", "Open attachment"), true, () -> {
+            sheet.dismiss();
+            fetchAttachment(attId, filename, mime, false);
+        }));
+        actions.addView(ui.option(t("保存到下载目录", "Save to Downloads"), false, () -> {
+            sheet.dismiss();
+            fetchAttachment(attId, filename, mime, true);
+        }));
+        actions.addView(ui.option(t("取消", "Cancel"), false, sheet::dismiss));
+        sheet.show();
+    }
+
+    private void fetchAttachment(String attId, String filename, String mime, boolean saveToDownloads) {
+        ui.feedback(t("正在准备附件…", "Preparing attachment…"));
+        rpc(WORK, "attachment", object("id", attId), (value, error) -> {
+            if (ui.isDestroyed()) return;
+            if (error != null) {
+                ui.feedback(t("获取附件失败：", "Failed to get attachment: ") + error);
+                return;
+            }
+            JSONObject info = (JSONObject) value;
+            String path = str(info, "path");
+            String name = str(info, "filename");
+            if (name.isEmpty()) name = filename;
+            String type = str(info, "mime");
+            if (type.isEmpty()) type = mime.isEmpty() ? "application/octet-stream" : mime;
+            java.io.File src = new java.io.File(path);
+            if (!src.isFile()) {
+                ui.feedback(t("附件文件不可用", "Attachment file unavailable"));
+                return;
+            }
+            if (saveToDownloads) {
+                final String finalName = name;
+                final String finalType = type;
+                WORK.execute(() -> {
+                    String err = saveAttachmentToDownloads(src, finalName, finalType);
+                    MAIN.post(() -> ui.feedback(err == null
+                        ? t("已保存到下载/iMail/" + finalName, "Saved to Downloads/iMail/" + finalName)
+                        : t("保存失败：", "Save failed: ") + err));
+                });
+            } else {
+                android.net.Uri uri = AttachmentProvider.uriFor(attId, src.getName());
+                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_VIEW)
+                    .setDataAndType(uri, type)
+                    .addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    ui.startActivity(android.content.Intent.createChooser(intent, name));
+                } catch (android.content.ActivityNotFoundException e) {
+                    ui.feedback(t("手机上没有可打开该文件的应用", "No app found to open this file"));
+                }
+            }
+        });
+    }
+
+    private String saveAttachmentToDownloads(java.io.File src, String filename, String mime) {
+        try {
+            if (android.os.Build.VERSION.SDK_INT >= 29) {
+                android.content.ContentValues values = new android.content.ContentValues();
+                values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, filename);
+                values.put(android.provider.MediaStore.Downloads.MIME_TYPE, mime);
+                values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                    android.os.Environment.DIRECTORY_DOWNLOADS + "/iMail");
+                android.net.Uri uri = ui.getContentResolver().insert(
+                    android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                if (uri == null) return "MediaStore insert failed";
+                try (java.io.InputStream in = new java.io.FileInputStream(src);
+                     java.io.OutputStream out = ui.getContentResolver().openOutputStream(uri)) {
+                    if (out == null) return "Cannot open output stream";
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+                }
+                return null;
+            }
+            java.io.File dir = new java.io.File(
+                android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS),
+                "iMail");
+            if (!dir.exists() && !dir.mkdirs()) return "Cannot create Downloads/iMail";
+            java.io.File dst = new java.io.File(dir, filename);
+            try (java.io.InputStream in = new java.io.FileInputStream(src);
+                 java.io.OutputStream out = new java.io.FileOutputStream(dst)) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+            }
+            return null;
+        } catch (Exception e) {
+            return e.getMessage();
         }
     }
 

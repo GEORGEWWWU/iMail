@@ -285,9 +285,12 @@ pub async fn sync_graph_inbox(
         let (detail, avatar_path) = if let Some(parsed) = mime_parsed {
             let avatar_path =
                 cache_sender_avatar(db, &parsed.from_addr, parsed.sender_avatar_bytes);
+            let mut attachments = parsed.attachments;
+            crate::cache_parsed_attachments(db, &mut attachments, parsed.attachment_blobs);
             let date_ts = graph_ts
                 .or_else(|| (parsed.date_ts > 0).then_some(parsed.date_ts))
                 .unwrap_or(0);
+            let has_attachments = !attachments.is_empty() || msg.has_attachments;
             let detail = MessageDetail {
                 summary: MessageSummary {
                     id: internal_id.clone(),
@@ -311,12 +314,12 @@ pub async fn sync_graph_inbox(
                     is_read: msg.is_read,
                     is_starred,
                     is_archived: false,
-                    has_attachments: !parsed.attachments.is_empty() || msg.has_attachments,
+                    has_attachments,
                     body_cached: true,
                 },
                 body_text: parsed.body_text,
                 body_html: parsed.body_html,
-                attachments: parsed.attachments,
+                attachments,
             };
             (detail, avatar_path)
         } else {
@@ -396,6 +399,38 @@ pub async fn sync_graph_inbox(
     }
 
     Ok((synced, new_notices))
+}
+
+pub(crate) async fn fetch_raw_mime_by_internet_id(
+    access_token: &str,
+    internet_message_id: &str,
+) -> Result<Vec<u8>> {
+    let escaped = internet_message_id.replace('\'', "''");
+    let query_val: String = url::form_urlencoded::byte_serialize(
+        format!("internetMessageId eq '{escaped}'").as_bytes(),
+    )
+    .collect();
+    let list_path = format!("/v1.0/me/messages?$top=1&$select=id&$filter={query_val}");
+    let (status, body) = graph_get(&list_path, access_token).await?;
+    if status != 200 {
+        bail!("查询 Outlook 邮件失败: {}", format_graph_error(status, &body));
+    }
+    #[derive(Deserialize)]
+    struct IdItem {
+        id: String,
+    }
+    #[derive(Deserialize)]
+    struct IdList {
+        value: Vec<IdItem>,
+    }
+    let list: IdList = serde_json::from_slice(&body).context("无法解析 Outlook 邮件 ID")?;
+    let first = list.value.first().context("服务器上未找到该邮件")?;
+    let mime_path = format!("/v1.0/me/messages/{}/$value", encode_path_segment(&first.id));
+    let (status, raw) = graph_get(&mime_path, access_token).await?;
+    if status != 200 || raw.is_empty() {
+        bail!("下载 Outlook 邮件原文失败 (HTTP {status})");
+    }
+    Ok(raw)
 }
 
 #[cfg(test)]

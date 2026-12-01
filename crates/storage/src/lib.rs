@@ -440,8 +440,10 @@ impl MailDatabase {
 
         for att in &detail.attachments {
             conn.execute(
-                "INSERT OR IGNORE INTO attachments(id, message_id, filename, mime_type, size_bytes, downloaded_path)
-                 VALUES (?1,?2,?3,?4,?5,?6)",
+                "INSERT INTO attachments(id, message_id, filename, mime_type, size_bytes, downloaded_path)
+                 VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(id) DO UPDATE SET
+                   downloaded_path = COALESCE(excluded.downloaded_path, attachments.downloaded_path)",
                 params![
                     att.id,
                     s.id,
@@ -621,6 +623,37 @@ impl MailDatabase {
             body_html,
             attachments,
         }))
+    }
+
+    pub fn get_attachment(&self, attachment_id: &str) -> Result<Option<Attachment>> {
+        let conn = self.conn.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT id, message_id, filename, mime_type, size_bytes, downloaded_path
+                 FROM attachments WHERE id = ?1",
+                params![attachment_id],
+                |r| {
+                    Ok(Attachment {
+                        id: r.get(0)?,
+                        message_id: r.get(1)?,
+                        filename: r.get(2)?,
+                        mime_type: r.get(3)?,
+                        size_bytes: r.get::<_, i64>(4)? as u64,
+                        downloaded_path: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn update_attachment_path(&self, attachment_id: &str, path: &str) -> Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE attachments SET downloaded_path = ?1 WHERE id = ?2",
+            params![path, attachment_id],
+        )?;
+        Ok(())
     }
 
     pub fn set_read(&self, msg_id: &str, is_read: bool) -> Result<()> {

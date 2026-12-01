@@ -4559,7 +4559,10 @@ impl IMailApp {
                                                 .flex_wrap()
                                                 .gap(px(8.0))
                                                 .children(detail.attachments.iter().enumerate().map(|(ai, att)| {
+                                                    let att_id_open = att.id.clone();
+                                                    let att_id_save = att.id.clone();
                                                     let fname = att.filename.clone();
+                                                    let fname_save = att.filename.clone();
                                                     let size_str = format_bytes(att.size_bytes);
                                                     div()
                                                         .id(SharedString::from(format!("att-{ai}")))
@@ -4592,15 +4595,65 @@ impl IMailApp {
                                                                         .child(size_str.clone()),
                                                                 ),
                                                         )
-                                                        .child(lucide_icon(IconName::Download, 13.5, p.accent_green))
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!("att-dl-{ai}")))
+                                                                .p(px(4.0))
+                                                                .rounded(px(6.0))
+                                                                .hover(|st| st.bg(p.bg_selected))
+                                                                .child(lucide_icon(IconName::Download, 13.5, p.accent_green))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    let db = this.db.clone();
+                                                                    let creds = this.creds.clone();
+                                                                    let att_id = att_id_save.clone();
+                                                                    let safe_name = security::sanitize_filename(&fname_save);
+                                                                    let dl_dir = this.data_dir.join("downloads");
+                                                                    this.show_toast(true, format!("正在下载附件: {safe_name}"), cx);
+                                                                    let task = this.rt.spawn(async move {
+                                                                        let cached = sync_engine::ensure_attachment_downloaded(&db, &creds, &att_id).await?;
+                                                                        std::fs::create_dir_all(&dl_dir)?;
+                                                                        let dest = dl_dir.join(&safe_name);
+                                                                        std::fs::copy(&cached, &dest)?;
+                                                                        Ok::<_, anyhow::Error>(dest)
+                                                                    });
+                                                                    cx.spawn(async move |view, cx| {
+                                                                        let res = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+                                                                        let _ = view.update(cx, |this, cx| {
+                                                                            match res {
+                                                                                Ok(dest) => this.show_toast(true, format!("附件已保存: {}", dest.display()), cx),
+                                                                                Err(err) => this.show_toast(false, format!("下载附件失败: {err}"), cx),
+                                                                            }
+                                                                            cx.notify();
+                                                                        });
+                                                                    })
+                                                                    .detach();
+                                                                })),
+                                                        )
                                                         .on_click(cx.listener(move |this, _, _, cx| {
+                                                            let db = this.db.clone();
+                                                            let creds = this.creds.clone();
+                                                            let att_id = att_id_open.clone();
                                                             let safe_name = security::sanitize_filename(&fname);
-                                                            let dl_dir = this.data_dir.join("downloads");
-                                                            let _ = std::fs::create_dir_all(&dl_dir);
-                                                            let dest = dl_dir.join(&safe_name);
-                                                            let _ = std::fs::write(&dest, format!("Attachment: {safe_name} ({size_str})"));
-                                                            this.show_toast(true, format!("附件已保存: {}", dest.display()), cx);
-                                                            cx.notify();
+                                                            this.show_toast(true, format!("正在打开附件: {safe_name}"), cx);
+                                                            let task = this.rt.spawn(async move {
+                                                                sync_engine::ensure_attachment_downloaded(&db, &creds, &att_id).await
+                                                            });
+                                                            cx.spawn(async move |view, cx| {
+                                                                let res = task.await.map_err(anyhow::Error::from).and_then(|r| r);
+                                                                let _ = view.update(cx, |this, cx| {
+                                                                    match res {
+                                                                        Ok(path) => {
+                                                                            if let Err(err) = platform_windows::open_local_file(&path) {
+                                                                                this.show_toast(false, format!("打开附件失败: {err}"), cx);
+                                                                            }
+                                                                        }
+                                                                        Err(err) => this.show_toast(false, format!("获取附件失败: {err}"), cx),
+                                                                    }
+                                                                    cx.notify();
+                                                                });
+                                                            })
+                                                            .detach();
                                                         }))
                                                 })),
                                         ),

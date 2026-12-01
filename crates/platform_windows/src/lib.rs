@@ -440,6 +440,45 @@ pub fn set_auto_start_enabled(enabled: bool, silent: bool) -> Result<()> {
     }
 }
 
+/// Opens a local file with the user's default Windows application via `ShellExecuteW`.
+pub fn open_local_file(path: &std::path::Path) -> Result<()> {
+    if !path.is_file() {
+        bail!("File does not exist: {}", path.display());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::PCWSTR;
+        let verb: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc.0 as isize) <= 32 {
+            bail!("ShellExecuteW failed to open file (code={})", rc.0 as isize);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Safely opens an http/https URL in the user's default system browser.
 /// Uses Win32 `ShellExecuteW` directly on Windows so query parameters containing `&`
 /// (such as OAuth 2.0 authorization URLs) are never split or mangled by `cmd.exe`.

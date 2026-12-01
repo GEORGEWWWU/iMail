@@ -33,5 +33,9 @@
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
+        <provider android:name=".AttachmentProvider"
+            android:authorities="com.imail.app.attachments"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 </manifest>

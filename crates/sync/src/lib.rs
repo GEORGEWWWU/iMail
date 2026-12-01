@@ -299,6 +299,141 @@ pub struct NewMailNotice {
     pub avatar_path: Option<std::path::PathBuf>,
 }
 
+pub(crate) fn cache_parsed_attachments(
+    db: &MailDatabase,
+    attachments: &mut [domain::Attachment],
+    blobs: Vec<(String, Vec<u8>)>,
+) {
+    let Some(data_dir) = db.db_path().parent() else {
+        return;
+    };
+    let root = data_dir.join("attachments");
+    let map: HashMap<String, Vec<u8>> = blobs.into_iter().collect();
+    for att in attachments.iter_mut() {
+        if let Some(bytes) = map.get(&att.id) {
+            let safe_name = security::sanitize_filename(&att.filename);
+            let dir = root.join(&att.id);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let dest = dir.join(&safe_name);
+                if std::fs::write(&dest, bytes).is_ok() {
+                    att.downloaded_path = Some(dest.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Ensures an attachment is available locally on disk.
+/// Returns the cached path immediately if present; otherwise fetches the parent message
+/// on demand (IMAP `UID FETCH` or Microsoft Graph `$value`), caches all its attachments,
+/// updates SQLite, and returns the local file path.
+pub async fn ensure_attachment_downloaded(
+    db: &MailDatabase,
+    creds: &CredentialStore,
+    attachment_id: &str,
+) -> Result<std::path::PathBuf> {
+    let att = db
+        .get_attachment(attachment_id)?
+        .context("附件记录不存在")?;
+    if let Some(ref existing) = att.downloaded_path {
+        let p = std::path::PathBuf::from(existing);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let detail = db
+        .get_message_detail(&att.message_id)?
+        .context("所属邮件不存在")?;
+    let account = db
+        .list_accounts()?
+        .into_iter()
+        .find(|a| a.id == detail.summary.account_id)
+        .context("所属邮箱账号不可用")?;
+    let secret = resolve_fresh_secret(&account, creds)
+        .await?
+        .ok_or(AuthenticationRejected)?;
+
+    let raw_mime = if account.provider == ProviderKind::Outlook
+        && account.auth_kind == AuthKind::OAuth2XOAuth2
+    {
+        if detail.summary.message_id_header.is_empty() {
+            bail!("该邮件缺少 Message-ID，无法从服务器补拉附件");
+        }
+        match microsoft_graph::fetch_raw_mime_by_internet_id(
+            &secret.secret,
+            &detail.summary.message_id_header,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(err) if err.is::<AuthenticationRejected>() => {
+                let refreshed = force_refresh_secret(&account, creds, secret)
+                    .await
+                    .ok_or(AuthenticationRejected)?;
+                microsoft_graph::fetch_raw_mime_by_internet_id(
+                    &refreshed.secret,
+                    &detail.summary.message_id_header,
+                )
+                .await?
+            }
+            Err(err) => return Err(err),
+        }
+    } else {
+        let mut session =
+            connect_imap_tls(&account.server, &account.email, account.auth_kind, &secret).await?;
+        let _ = examine_inbox(&mut session).await?;
+        let uid = detail.summary.uid;
+        let query = uid.to_string();
+        let mut raw_opt: Option<Vec<u8>> = None;
+        tokio::time::timeout(Duration::from_secs(45), async {
+            let mut fetches = session.uid_fetch(&query, "BODY.PEEK[]").await?;
+            while let Some(item) = fetches.next().await {
+                if let Ok(fetch) = item {
+                    if let Some(body) = fetch.body() {
+                        raw_opt = Some(body.to_vec());
+                        break;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("下载附件超时")??;
+        let _ = tokio::time::timeout(Duration::from_secs(5), session.logout()).await;
+        raw_opt.context("服务器上未找到该邮件的附件内容")?
+    };
+
+    let parsed = mime_reader::parse_raw_mime(&raw_mime, &detail.summary.id)?;
+    let blob_map: HashMap<String, Vec<u8>> = parsed.attachment_blobs.into_iter().collect();
+    let data_dir = db.db_path().parent().context("无法确定数据目录")?;
+    let root = data_dir.join("attachments");
+
+    let mut target_path: Option<std::path::PathBuf> = None;
+    for existing_att in &detail.attachments {
+        let matched = parsed
+            .attachments
+            .iter()
+            .find(|p| p.filename == existing_att.filename && p.size_bytes == existing_att.size_bytes)
+            .or_else(|| parsed.attachments.iter().find(|p| p.filename == existing_att.filename));
+        if let Some(m) = matched {
+            if let Some(bytes) = blob_map.get(&m.id) {
+                let safe_name = security::sanitize_filename(&existing_att.filename);
+                let dir = root.join(&existing_att.id);
+                std::fs::create_dir_all(&dir)?;
+                let dest = dir.join(&safe_name);
+                std::fs::write(&dest, bytes)?;
+                let path_str = dest.to_string_lossy().into_owned();
+                db.update_attachment_path(&existing_att.id, &path_str)?;
+                if existing_att.id == att.id {
+                    target_path = Some(dest);
+                }
+            }
+        }
+    }
+
+    target_path.context("未在邮件原文中找到匹配的附件数据")
+}
+
 pub(crate) fn cache_sender_avatar(
     db: &MailDatabase,
     from_addr: &str,
@@ -494,6 +629,8 @@ where
         }
 
         let avatar_path = cache_sender_avatar(db, &parsed.from_addr, parsed.sender_avatar_bytes);
+        let mut attachments = parsed.attachments;
+        cache_parsed_attachments(db, &mut attachments, parsed.attachment_blobs);
 
         // Prefer IMAP server arrival time (INTERNALDATE) so emails with missing/malformed
         // Date headers never fall back to sync time and jump to the top of the inbox.
@@ -504,6 +641,7 @@ where
             .or_else(|| (parsed.date_ts > 0).then_some(parsed.date_ts))
             .unwrap_or(0);
 
+        let has_attachments = !attachments.is_empty();
         let detail = MessageDetail {
             summary: MessageSummary {
                 id: internal_id.clone(),
@@ -523,12 +661,12 @@ where
                 is_read,
                 is_starred,
                 is_archived: false,
-                has_attachments: !parsed.attachments.is_empty(),
+                has_attachments,
                 body_cached: true,
             },
             body_text: parsed.body_text,
             body_html: parsed.body_html,
-            attachments: parsed.attachments,
+            attachments,
         };
 
         let was_newly_inserted = db.upsert_message(&detail)?;

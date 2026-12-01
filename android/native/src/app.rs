@@ -288,7 +288,7 @@ impl App {
                 } else {
                     self.db.clear_mail_cache()?;
                 }
-                for path in ["images", "avatars"] {
+                for path in ["images", "avatars", "attachments"] {
                     let path = self.data.join(path);
                     if path.is_dir() {
                         std::fs::remove_dir_all(path)?;
@@ -307,6 +307,20 @@ impl App {
                         "last_sync":a.last_sync_at})).collect::<Vec<_>>(),
                     "counts":self.db.counts_overview()?, "db_bytes":self.db.db_size_bytes()});
                 Ok(json!(serde_json::to_string_pretty(&data)?))
+            }
+            "attachment" => {
+                let att = self
+                    .db
+                    .get_attachment(id)?
+                    .context("Attachment is unavailable")?;
+                let path = self.runtime.block_on(
+                    sync_engine::ensure_attachment_downloaded(&self.db, &self.vault, id),
+                )?;
+                Ok(json!({
+                    "path": path.to_string_lossy(),
+                    "filename": att.filename,
+                    "mime": att.mime_type,
+                }))
             }
             "image" => {
                 let src = value["url"].as_str().context("Missing image URL")?;
