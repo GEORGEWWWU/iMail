@@ -280,12 +280,16 @@ public final class Engine extends Application {
         for (int i = 0; i < items.length(); i++) postMail(item(items, i), selectedSound(), false);
     }
 
-    static void manageBackground(Context context) {
+    static boolean hasEnabledAccounts() {
         JSONArray accounts = array(state, "accounts");
-        boolean hasEnabled = false;
-        for (int i = 0; i < accounts.length(); i++) hasEnabled |= item(accounts, i).optBoolean("enabled");
+        for (int i = 0; i < accounts.length(); i++)
+            if (item(accounts, i).optBoolean("enabled")) return true;
+        return false;
+    }
+
+    static void manageBackground(Context context) {
         Intent intent = new Intent(context, SyncService.class);
-        if (hasEnabled) {
+        if (hasEnabledAccounts()) {
             if (activity == null || !activity.isVisible || SyncService.running) return;
             try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);

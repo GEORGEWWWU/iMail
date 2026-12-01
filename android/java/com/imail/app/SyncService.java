@@ -20,10 +20,13 @@ public final class SyncService extends Service {
             .setSmallIcon(R.drawable.ic_mail).setContentTitle("iMail")
             .setContentText(t("正在后台接收邮件", "Receiving mail in the background"))
             .setContentIntent(openMail("")).setOngoing(true).setShowWhen(false).build());
-        if (startupError == null) rpc(COMMANDS, "resume", object(), (result, error) -> {
-            if (error != null) stopSelf();
+        if (startupError != null || !hasEnabledAccounts()) {
+            stopSelf(id);
+            return START_NOT_STICKY;
+        }
+        rpc(COMMANDS, "resume", object(), (result, error) -> {
+            if (error != null) stopSelf(id);
         });
-        else stopSelf();
         return START_STICKY;
     }
 

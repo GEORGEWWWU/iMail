@@ -5,6 +5,7 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <application android:name=".Engine" android:label="iMail" android:icon="@drawable/imail"
         android:allowBackup="false" android:extractNativeLibs="false" android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false" android:supportsRtl="true">
@@ -15,9 +16,10 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <service android:name=".SyncService" android:exported="false" android:foregroundServiceType="specialUse">
+        <service android:name=".SyncService" android:exported="false" android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-enabled continuous mailbox receipt over IMAP IDLE with new-mail notifications." />
+                android:value="Continuous receipt for connected mailboxes over IMAP IDLE or polling." />
         </service>
     </application>
 </manifest>

@@ -72,6 +72,9 @@ final class Preferences {
             enabled -> patch(ui, "low_performance_mode", enabled, false));
 
         LinearLayout sync = card(ui, content, t("同步与通知", "Sync and notifications"));
+        TextView background = row(ui, sync, t("后台收信权限", "Background mail permission"),
+            ui.backgroundMailStatus(), ui::openBackgroundMailSettings);
+        background.setTag("background-mail-permission");
         int[] poll = {15, 30, 60, 180};
         int checkedPoll = java.util.Arrays.binarySearch(poll, s.optInt("default_poll_interval_secs", 30));
         choiceRow(ui, sync, t("轮询兜底间隔", "Fallback polling interval"), new String[]{"15 s", "30 s", "60 s", "3 min"},
@@ -373,16 +376,19 @@ final class Preferences {
         return row;
     }
 
-    private static void row(MainActivity ui, LinearLayout parent, String name, String value, Runnable click) {
+    private static TextView row(MainActivity ui, LinearLayout parent, String name, String value, Runnable click) {
         LinearLayout row = preferenceRow(ui, parent, name);
+        TextView detail = null;
         if (!value.isEmpty() && !"＋".equals(value) && !"⋯".equals(value)) {
-            row.addView(ui.label(value, 12, ui.muted));
+            detail = ui.label(value, 12, ui.muted);
+            row.addView(detail);
             ui.hgap(row, 5);
         }
         int icon = "＋".equals(value) ? R.drawable.lucide_plus :
             ("⋯".equals(value) ? R.drawable.lucide_ellipsis : R.drawable.lucide_chevron_right);
         row.addView(ui.glyph(icon, 13, ui.muted), new LinearLayout.LayoutParams(ui.dp(13), ui.dp(13)));
         row.setOnClickListener(v -> click.run());
+        return detail;
     }
 
     private static void choiceRow(MainActivity ui, LinearLayout parent, String name, String[] values, int index,

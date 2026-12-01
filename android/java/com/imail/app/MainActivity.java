@@ -111,6 +111,33 @@ public final class MainActivity extends Activity {
         stopAudition();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        if (root != null) {
+            TextView status = root.findViewWithTag("background-mail-permission");
+            if (status != null) status.setText(backgroundMailStatus());
+        }
+    }
+
+    private boolean batteryExempt() {
+        return getSystemService(PowerManager.class).isIgnoringBatteryOptimizations(getPackageName());
+    }
+
+    String backgroundMailStatus() {
+        return batteryExempt() ? t("已允许", "Allowed") : t("受省电限制", "Battery restricted");
+    }
+
+    void openBackgroundMailSettings() {
+        Uri app = Uri.fromParts("package", getPackageName(), null);
+        if (!batteryExempt()) {
+            try {
+                startActivity(new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, app));
+                return;
+            } catch (ActivityNotFoundException | SecurityException ignored) { }
+        }
+        startActivity(new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, app));
+    }
+
     @Override protected void onDestroy() {
         handler.removeCallbacks(changed);
         handler.removeCallbacks(find);
