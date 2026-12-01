@@ -4,7 +4,8 @@ import android.Manifest;
 import android.app.*;
 import android.content.*;
 import android.content.pm.PackageManager;
-import android.graphics.BitmapFactory;
+import android.graphics.*;
+import android.graphics.drawable.Drawable;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.provider.Settings;
@@ -268,16 +269,87 @@ public final class Engine extends Application {
         String from = str(item, "from");
         if (from.isEmpty()) from = str(item, "address");
         String snippet = str(item, "snippet");
+        String provider = resolveAccountProvider(str(item, "provider"), str(item, "account"));
+        int brandColor = providerBrandColor(provider);
         Notification.Builder builder = notification(mailChannel(sound)).setSmallIcon(R.drawable.ic_mail)
-            .setColor(0xff168a5b).setContentTitle(str(item, "subject")).setContentText(from + " · " + snippet)
+            .setColor(brandColor).setContentTitle(str(item, "subject")).setContentText(from + " · " + snippet)
             .setStyle(new Notification.BigTextStyle().bigText(snippet))
             .setContentIntent(openMail(id)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setCategory(Notification.CATEGORY_EMAIL).setPriority(Notification.PRIORITY_HIGH);
         if (Build.VERSION.SDK_INT < 26) builder.setSound(soundUri(sound), AudioManager.STREAM_MUSIC);
-        String avatar = str(item, "avatar");
-        if (!avatar.isEmpty()) builder.setLargeIcon(BitmapFactory.decodeFile(avatar));
+        Bitmap badge = providerNotificationBitmap(provider);
+        if (badge != null) builder.setLargeIcon(badge);
         if (preview && Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(10000);
         manager.notify(preview ? "preview" : "mail:" + id, 2, builder.build());
+    }
+
+    static String resolveAccountProvider(String explicit, String accountEmail) {
+        if (!explicit.isEmpty()) return explicit;
+        JSONArray accounts = array(state, "accounts");
+        if (!accountEmail.isEmpty()) {
+            for (int i = 0; i < accounts.length(); i++) {
+                JSONObject a = item(accounts, i);
+                if (accountEmail.equalsIgnoreCase(str(a, "email"))) {
+                    String p = str(a, "provider");
+                    if (!p.isEmpty()) return p;
+                }
+            }
+            String lower = accountEmail.toLowerCase(java.util.Locale.ROOT);
+            if (lower.endsWith("@gmail.com") || lower.endsWith("@googlemail.com")) return "Gmail";
+            if (lower.endsWith("@qq.com") || lower.endsWith("@foxmail.com")) return "QqMail";
+            if (lower.endsWith("@outlook.com") || lower.endsWith("@hotmail.com") || lower.endsWith("@live.com") || lower.endsWith("@msn.com")) return "Outlook";
+            if (lower.endsWith("@163.com") || lower.endsWith("@126.com") || lower.endsWith("@yeah.net")) return "NetEase163";
+            if (lower.endsWith("@icloud.com") || lower.endsWith("@me.com") || lower.endsWith("@mac.com")) return "ICloud";
+        }
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject a = item(accounts, i);
+            if (a.optBoolean("enabled")) {
+                String p = str(a, "provider");
+                if (!p.isEmpty()) return p;
+            }
+        }
+        return "CustomImap";
+    }
+
+    static int providerBrandColor(String provider) {
+        switch (provider) {
+            case "Gmail": return 0xffea4335;
+            case "QqMail": return 0xff12b7f5;
+            case "Outlook": return 0xff0078d4;
+            case "NetEase163": return 0xffd93025;
+            case "ICloud": return 0xff111111;
+            default: return 0xff168a5b;
+        }
+    }
+
+    static int providerDrawable(String provider) {
+        switch (provider) {
+            case "Gmail": return R.drawable.provider_google;
+            case "Outlook": return R.drawable.provider_outlook;
+            case "QqMail": return R.drawable.provider_qq;
+            case "NetEase163": return R.drawable.provider_netease;
+            case "ICloud": return R.drawable.provider_icloud;
+            default: return R.drawable.provider_imap;
+        }
+    }
+
+    static Bitmap providerNotificationBitmap(String provider) {
+        int size = 192;
+        float radius = size * 0.24f;
+        int inset = Math.round(size * 0.22f);
+        Bitmap bitmap = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(bitmap);
+        Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        paint.setColor(providerBrandColor(provider));
+        canvas.drawRoundRect(new RectF(0, 0, size, size), radius, radius, paint);
+        Drawable icon = instance.getDrawable(providerDrawable(provider));
+        if (icon != null) {
+            icon = icon.mutate();
+            icon.setColorFilter(Color.WHITE, PorterDuff.Mode.SRC_IN);
+            icon.setBounds(inset, inset, size - inset, size - inset);
+            icon.draw(canvas);
+        }
+        return bitmap;
     }
 
     private static void deliver(JSONArray items) {
