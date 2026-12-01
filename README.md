@@ -74,13 +74,12 @@
 
 ## 安卓版
 
-`dist/iMail-Android-universal.apk` 支持 Android 6.0（API 23）及以上的 ARM 手机，包含 arm64-v8a 和 armeabi-v7a。安卓端使用原生界面及 Android Keystore，邮件同步、搜索和安全阅读复用 Rust 核心。Gmail 使用应用专用密码，Outlook 使用系统浏览器进行 Microsoft 授权。
+`dist/iMail-Android-universal.apk` 支持 Android 6.0（API 23）及以上的 ARM 手机，包含 arm64-v8a 和 armeabi-v7a。安卓端使用与桌面版一致的控件样式及 Android Keystore，邮件同步、搜索和安全阅读复用 Rust 核心。Gmail 使用应用专用密码，Outlook 使用系统浏览器进行 Microsoft 授权。
 
-需要 JDK 17、Android SDK 36、Build Tools 36.0.0、NDK r27c 和 Rust Android 目标。在 PowerShell 中运行：
+需要 JDK 17、Android SDK 36、Build Tools 36.0.0、NDK r27c 和 Rust Android 目标。首次配置 Rust 目标时运行以下命令。
 
 ```powershell
 rustup target add aarch64-linux-android armv7-linux-androideabi
-pwsh -File scripts/build-android.ps1 -Sdk "I:/AndroidDev/sdk" -Jdk "I:/AndroidDev/jdk/jdk-17"
 ```
 
 签名密钥由构建脚本保存在 Cargo 工具目录。发布覆盖更新时继续使用同一密钥，或通过 `-Keystore` 和 `IMAIL_ANDROID_KEYSTORE_PASSWORD` 指定已有签名。
@@ -88,12 +87,10 @@ pwsh -File scripts/build-android.ps1 -Sdk "I:/AndroidDev/sdk" -Jdk "I:/AndroidDe
 ---
 ## 从源码构建
 
-需要 Windows 10/11 x64、Rust stable 与 MSVC Build Tools：
+需要 Windows 10/11 x64、Rust stable、MSVC Build Tools 和上述 Android 工具链。每次交付使用统一脚本，同时生成 Windows EXE、Android APK 和校验文件。
 
 ```powershell
-# 测试与构建 Release 单文件可执行程序
-cargo test --workspace
-cargo build --release
+pwsh -File scripts/build-dist.ps1
 ```
 
 ---

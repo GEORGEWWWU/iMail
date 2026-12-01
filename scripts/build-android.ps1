@@ -4,6 +4,7 @@ param(
     [string]$Jdk = $env:JAVA_HOME,
     [string]$Keystore,
     [string]$KeyAlias = "imail-android",
+    [string]$OutputDirectory,
     [switch]$Arm64Only,
     [switch]$SkipNative
 )
@@ -24,7 +25,7 @@ $toolchain = Join-Path $Ndk "toolchains/llvm/prebuilt/windows-x86_64/bin"
 $tools = Join-Path $Sdk "build-tools/36.0.0"
 $jar = Join-Path $Sdk "platforms/android-36/android.jar"
 $work = Join-Path $env:CARGO_TARGET_DIR "imail-apk"
-$dist = Join-Path $root "dist"
+$dist = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else { Join-Path $root "dist" }
 $source = Join-Path $root "android"
 $classes = Join-Path $work "classes"
 $zipRoot = Join-Path $work "package"
@@ -35,8 +36,11 @@ $versionParts = $version.Split('.')
 $versionCode = 10000 * [int]$versionParts[0] + 100 * [int]$versionParts[1] + [int]$versionParts[2]
 New-Item -ItemType Directory -Force $work,$dist,$classes,$zipRoot,$assets,"$resources/drawable-nodpi","$resources/values" | Out-Null
 Get-ChildItem $classes -Filter "*.class" -Recurse | Remove-Item
+foreach ($directory in @("$resources/drawable-nodpi", "$resources/values")) {
+    Get-ChildItem -LiteralPath $directory -File | Remove-Item
+}
 Copy-Item "$root/assets/imail-icon-256.png" "$resources/drawable-nodpi/imail.png" -Force
-Copy-Item "$source/res/values/styles.xml" "$resources/values/styles.xml" -Force
+Copy-Item "$source/res/values/*.xml" "$resources/values/" -Force
 Copy-Item "$source/res/drawable-nodpi/*.xml" "$resources/drawable-nodpi/" -Force
 foreach ($icon in Get-ChildItem "$root/assets/providers/*.svg") {
     [xml]$svg = Get-Content $icon.FullName -Raw

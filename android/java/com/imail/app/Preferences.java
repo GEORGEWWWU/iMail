@@ -1,11 +1,9 @@
 package com.imail.app;
 
-import android.app.Dialog;
 import android.content.Intent;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
-import android.os.Build;
 import android.text.InputType;
 import android.view.*;
 import android.widget.*;
@@ -23,7 +21,7 @@ final class Preferences {
         ui.base();
         ui.toolbar(t("设置", "Settings"), ui::onBackPressed, null);
         LinearLayout content = ui.scroll(ui.root);
-        ui.pad(content, 17, 5, 17, 24);
+        ui.pad(content, 10, 4, 10, 16);
         JSONObject s = settings();
         JSONArray counts = array(state, "counts");
         LinearLayout stats = card(ui, content, t("收件概览", "Mail activity"));
@@ -57,11 +55,10 @@ final class Preferences {
         String[] themes = {t("跟随系统", "System"), t("淡白浅色", "Light"), t("纯黑深色", "Dark")};
         String theme = str(s, "theme");
         int selected = "Dark".equals(theme) ? 2 : ("Light".equals(theme) ? 1 : 0);
-        row(ui, appearance, t("主题", "Theme"), themes[selected],
-            () -> ui.choose(t("主题", "Theme"), themes, i -> patch(ui, "theme", modes[i], true)));
-        row(ui, appearance, t("语言", "Language"), zh() ? "简体中文" : "English",
-            () -> ui.choose(t("语言", "Language"), new String[]{"简体中文", "English"},
-                i -> patch(ui, "locale", i == 0 ? "ZhCn" : "EnUs", true)));
+        choiceRow(ui, appearance, t("主题", "Theme"), themes, selected,
+            i -> patch(ui, "theme", modes[i], true));
+        choiceRow(ui, appearance, t("语言", "Language"), new String[]{"简体中文", "English"}, zh() ? 0 : 1,
+            i -> patch(ui, "locale", i == 0 ? "ZhCn" : "EnUs", true));
         toggle(ui, appearance, t("默认阻止远程图片", "Block remote images"), s.optBoolean("block_remote_images_by_default"),
             enabled -> patch(ui, "block_remote_images_by_default", enabled, false));
         toggle(ui, appearance, t("低性能模式", "Low performance mode"), s.optBoolean("low_performance_mode"),
@@ -69,9 +66,9 @@ final class Preferences {
 
         LinearLayout sync = card(ui, content, t("同步与通知", "Sync and notifications"));
         int[] poll = {15, 30, 60, 180};
-        row(ui, sync, t("轮询兜底间隔", "Fallback polling interval"), s.optInt("default_poll_interval_secs", 30) + " s",
-            () -> ui.choose(t("轮询兜底间隔", "Fallback polling interval"), new String[]{"15 s", "30 s", "60 s", "3 min"},
-                i -> patch(ui, "default_poll_interval_secs", poll[i], true)));
+        int checkedPoll = java.util.Arrays.binarySearch(poll, s.optInt("default_poll_interval_secs", 30));
+        choiceRow(ui, sync, t("轮询兜底间隔", "Fallback polling interval"), new String[]{"15 s", "30 s", "60 s", "3 min"},
+            checkedPoll < 0 ? 1 : checkedPoll, i -> patch(ui, "default_poll_interval_secs", poll[i], true));
         toggle(ui, sync, t("退出界面后继续收信", "Keep receiving in background"), s.optBoolean("minimize_to_tray_on_close"),
             enabled -> {
                 patch(ui, "minimize_to_tray_on_close", enabled, false);
@@ -94,27 +91,22 @@ final class Preferences {
         String[] names = {"Gmail / Google", "Outlook", "Apple Mail", "Microsoft Chime", "Google Pizzicato"};
         String sound = str(s, "notification_sound_id");
         int i = java.util.Arrays.asList(SOUNDS).indexOf(sound);
-        row(ui, sync, t("提示音", "Sound"), names[Math.max(i, 0)], () -> ui.choose(t("提示音", "Sound"), names, index -> {
+        choiceRow(ui, sync, t("提示音", "Sound"), names, Math.max(i, 0), index -> {
             playSound(SOUNDS[index], settings().optInt("notification_sound_volume", 50));
             patch(ui, "notification_sound_id", SOUNDS[index], true);
-        }));
-        LinearLayout volumeRow = ui.row();
-        TextView volumeTitle = ui.label(t("音量", "Volume"), 15, ui.ink);
-        volumeRow.addView(volumeTitle);
-        SeekBar volume = new SeekBar(ui);
-        volume.setMax(100);
-        volume.setProgress(s.optInt("notification_sound_volume", 50));
-        volume.setProgressTintList(android.content.res.ColorStateList.valueOf(ui.accent));
-        volume.setThumbTintList(android.content.res.ColorStateList.valueOf(ui.accent));
-        volume.setContentDescription(t("音量", "Volume"));
-        volumeRow.addView(volume, new LinearLayout.LayoutParams(0, ui.dp(45), 1));
-        TextView percent = ui.label(volume.getProgress() + "%", 13, ui.muted);
-        volumeRow.addView(percent);
-        volume.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(SeekBar bar, int progress, boolean user) { percent.setText(progress + "%"); }
-            @Override public void onStartTrackingTouch(SeekBar bar) {}
-            @Override public void onStopTrackingTouch(SeekBar bar) { patch(ui, "notification_sound_volume", bar.getProgress(), false); }
         });
+        LinearLayout volumeRow = ui.row();
+        TextView volumeTitle = ui.label(t("音量", "Volume"), 13, ui.ink);
+        volumeRow.addView(volumeTitle);
+        int value = s.optInt("notification_sound_volume", 50);
+        TextView percent = ui.label(value + "%", 12, ui.muted);
+        FlatControls.Slider volume = new FlatControls.Slider(ui, t("音量", "Volume"), value, (progress, finished) -> {
+            percent.setText(progress + "%");
+            if (finished) patch(ui, "notification_sound_volume", progress, false);
+        });
+        volumeRow.addView(volume, new LinearLayout.LayoutParams(0, ui.dp(36), 1));
+        percent.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        volumeRow.addView(percent, new LinearLayout.LayoutParams(ui.dp(36), -2));
         sync.addView(volumeRow);
         row(ui, sync, t("预览新邮件提醒", "Preview new mail banner"), "", () -> {
             ui.mailBanner(t("这是一条新邮件提醒", "This is a new mail preview"), "iMail", "");
@@ -149,8 +141,8 @@ final class Preferences {
 
     private static void stat(MainActivity ui, LinearLayout row, String name, int number) {
         LinearLayout cell = ui.column();
-        ui.pad(cell, 1, 7, 3, 10);
-        TextView count = ui.label(String.valueOf(number), 22, ui.ink);
+        ui.pad(cell, 1, 4, 3, 8);
+        TextView count = ui.label(String.valueOf(number), 18, ui.ink);
         ui.bold(count);
         cell.addView(count);
         ui.gap(cell, 4);
@@ -162,9 +154,9 @@ final class Preferences {
         ui.page = "accounts";
         ui.base();
         ui.toolbar(t("管理账号", "Manage accounts"), () -> show(ui),
-            ui.icon("＋", t("连接邮箱", "Connect mailbox"), () -> add(ui, null, null)));
+            ui.icon(R.drawable.lucide_plus, t("连接邮箱", "Connect mailbox"), () -> add(ui, null, null)));
         LinearLayout content = ui.scroll(ui.root);
-        ui.pad(content, 17, 7, 17, 19);
+        ui.pad(content, 10, 4, 10, 16);
         JSONArray items = array(state, "accounts");
         if (items.length() == 0) {
             LinearLayout intro = card(ui, content, t("还没有连接的邮箱", "No connected mailboxes"));
@@ -240,7 +232,7 @@ final class Preferences {
         };
         ui.toolbar(t("连接邮箱", "Connect mailbox"), back, null);
         LinearLayout content = ui.scroll(ui.root);
-        ui.pad(content, 17, 6, 17, 23);
+        ui.pad(content, 10, 4, 10, 16);
         rpc(COMMANDS, "templates", object("zh", zh()), (value, error) -> {
             if (ui.isDestroyed() || !"add".equals(ui.page) || !content.isAttachedToWindow()) return;
             if (error != null) { ui.feedback(error); return; }
@@ -260,23 +252,24 @@ final class Preferences {
 
     private static void providers(MainActivity ui, LinearLayout content, JSONArray templates, Runnable back) {
         content.removeAllViews();
-        TextView headline = ui.label(t("选择邮箱服务", "Choose a mail provider"), 26, ui.ink);
+        TextView headline = ui.label(t("选择邮箱服务", "Choose a mail provider"), 16, ui.ink);
         ui.bold(headline);
-        ui.pad(headline, 4, 13, 4, 15);
+        ui.pad(headline, 4, 6, 4, 10);
         content.addView(headline);
         for (int i = 0; i < templates.length(); i++) {
             JSONObject template = item(templates, i);
             String provider = str(template, "id");
             LinearLayout tile = ui.row();
-            ui.pad(tile, 13, 10, 13, 10);
-            tile.setBackground(ui.clickable(ui.surface, 16));
-            ImageView avatar = ui.providerIcon(provider, ui.raised);
-            tile.addView(avatar, new LinearLayout.LayoutParams(ui.dp(40), ui.dp(40)));
-            ui.hgap(tile, 12);
-            TextView name = ui.label(str(template, "name"), 16, ui.ink);
+            ui.pad(tile, 10, 7, 10, 7);
+            tile.setBackground(ui.clickable(ui.surface, 8));
+            ImageView avatar = ui.providerIcon(provider, 26);
+            tile.addView(avatar, new LinearLayout.LayoutParams(ui.dp(26), ui.dp(26)));
+            ui.hgap(tile, 8);
+            TextView name = ui.label(str(template, "name"), 13, ui.ink);
             ui.bold(name);
             tile.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-            tile.addView(ui.label("›", 22, ui.soft));
+            tile.addView(ui.glyph(R.drawable.lucide_chevron_right, 13, ui.muted),
+                new LinearLayout.LayoutParams(ui.dp(13), ui.dp(13)));
             tile.setOnClickListener(v -> form(ui, content, template, null, back, templates));
             content.addView(tile);
             ui.gap(content, 8);
@@ -296,7 +289,7 @@ final class Preferences {
         JSONArray links = array(template, "links");
         for (int i = 0; i < links.length(); i++) {
             JSONObject link = item(links, i);
-            panel.addView(ui.option(str(link, "title") + " ↗", false, () -> ui.openBrowser(str(link, "url"))));
+            panel.addView(ui.option(str(link, "title"), false, () -> ui.openBrowser(str(link, "url"))));
         }
         JSONObject previous = prior == null ? object() : prior;
         EditText email = ui.input(str(template, "hint"), str(previous, "email"));
@@ -379,49 +372,70 @@ final class Preferences {
 
     private static LinearLayout card(MainActivity ui, LinearLayout parent, String title) {
         LinearLayout card = ui.column();
-        ui.pad(card, 15, 14, 15, 13);
-        card.setBackground(ui.round(ui.surface, 20));
-        TextView heading = ui.label(title, 16, ui.ink);
+        ui.pad(card, 12, 10, 12, 8);
+        card.setBackground(ui.round(ui.surface, 9));
+        TextView heading = ui.label(title, 14, ui.ink);
         ui.bold(heading);
         card.addView(heading);
         ui.gap(card, 7);
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(-1, -2);
-        params.bottomMargin = ui.dp(10);
+        params.bottomMargin = ui.dp(8);
         parent.addView(card, params);
         return card;
     }
 
-    private static void row(MainActivity ui, LinearLayout parent, String name, String value, Runnable click) {
+    private static LinearLayout preferenceRow(MainActivity ui, LinearLayout parent, String name) {
         LinearLayout row = ui.row();
-        ui.pad(row, 1, 7, 1, 7);
-        row.setMinimumHeight(ui.dp(44));
-        row.setBackground(ui.clickable(0, 10));
-        TextView label = ui.label(name, 15, ui.ink);
+        ui.pad(row, 2, 3, 2, 3);
+        row.setMinimumHeight(ui.dp(36));
+        row.setBackground(ui.clickable(0, 6));
+        TextView label = ui.label(name, 13, ui.ink);
         row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        row.addView(ui.label(value.isEmpty() ? "›" : value + "  ›", 13, ui.muted));
-        row.setOnClickListener(view -> click.run());
         parent.addView(row);
+        return row;
     }
 
-    private static void toggle(MainActivity ui, LinearLayout parent, String title, boolean checked,
-                               Toggle click) {
-        LinearLayout row = ui.row();
-        ui.pad(row, 1, 4, 1, 4);
-        row.setMinimumHeight(ui.dp(43));
-        TextView label = ui.label(title, 15, ui.ink);
-        row.addView(label, new LinearLayout.LayoutParams(0, -2, 1));
-        Switch control = new Switch(ui);
-        control.setContentDescription(title);
-        control.setChecked(checked);
-        if (Build.VERSION.SDK_INT >= 23) {
-            int[][] states = {{android.R.attr.state_checked}, {}};
-            control.setThumbTintList(new android.content.res.ColorStateList(states, new int[]{ui.accent, ui.soft}));
-            control.setTrackTintList(new android.content.res.ColorStateList(states, new int[]{ui.accentWash, ui.raised}));
+    private static void row(MainActivity ui, LinearLayout parent, String name, String value, Runnable click) {
+        LinearLayout row = preferenceRow(ui, parent, name);
+        if (!value.isEmpty() && !"＋".equals(value) && !"⋯".equals(value)) {
+            row.addView(ui.label(value, 12, ui.muted));
+            ui.hgap(row, 5);
         }
-        control.setOnCheckedChangeListener((view, enabled) -> click.accept(enabled));
-        row.addView(control);
-        row.setOnClickListener(v -> control.setChecked(!control.isChecked()));
-        parent.addView(row);
+        int icon = "＋".equals(value) ? R.drawable.lucide_plus :
+            ("⋯".equals(value) ? R.drawable.lucide_ellipsis : R.drawable.lucide_chevron_right);
+        row.addView(ui.glyph(icon, 13, ui.muted), new LinearLayout.LayoutParams(ui.dp(13), ui.dp(13)));
+        row.setOnClickListener(v -> click.run());
+    }
+
+    private static void choiceRow(MainActivity ui, LinearLayout parent, String name, String[] values, int index,
+                                  MainActivity.Selection selected) {
+        LinearLayout row = preferenceRow(ui, parent, name);
+        LinearLayout button = ui.row();
+        ui.pad(button, 7, 0, 7, 0);
+        button.setMinimumHeight(ui.dp(28));
+        button.setBackground(ui.clickable(ui.field, 6));
+        button.addView(ui.label(values[index], 12, ui.ink));
+        ui.hgap(button, 6);
+        button.addView(ui.glyph(R.drawable.lucide_chevron_down, 12, ui.muted),
+            new LinearLayout.LayoutParams(ui.dp(12), ui.dp(12)));
+        Runnable choose = () -> ui.choices(name, values, index, button, selected);
+        button.setContentDescription(name + " · " + values[index]);
+        button.setOnClickListener(v -> choose.run());
+        row.setOnClickListener(v -> choose.run());
+        row.addView(button);
+    }
+
+    private static void toggle(MainActivity ui, LinearLayout parent, String title, boolean checked, Toggle click) {
+        LinearLayout row = preferenceRow(ui, parent, title);
+        FlatControls.Switch control = new FlatControls.Switch(ui, title, checked);
+        Runnable change = () -> {
+            boolean value = !control.isChecked();
+            control.setChecked(value);
+            click.accept(value);
+        };
+        control.setOnClickListener(v -> change.run());
+        row.addView(control, new LinearLayout.LayoutParams(ui.dp(46), ui.dp(30)));
+        row.setOnClickListener(v -> change.run());
     }
 
     private static void patch(MainActivity ui, String key, Object value, boolean rerender) { save(ui, object(key, value), rerender); }

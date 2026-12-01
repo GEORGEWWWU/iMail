@@ -1,0 +1,7 @@
+<resources>
+    <item name="app_frame" type="id" />
+    <item name="inbox_toolbar" type="id" />
+    <item name="inbox_filters" type="id" />
+    <item name="mail_list" type="id" />
+    <item name="provider_badge" type="id" />
+</resources>

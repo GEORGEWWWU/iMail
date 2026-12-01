@@ -1,6 +1,5 @@
 package com.imail.app;
 
-import android.app.Dialog;
 import android.graphics.*;
 import android.graphics.drawable.GradientDrawable;
 import android.text.*;
@@ -52,10 +51,10 @@ final class Reader {
         JSONObject message = obj(detail, "summary");
         String plain = str(detail, "plain");
         ui.root.removeAllViews();
-        TextView more = ui.icon("⋯", t("更多邮件操作", "More message actions"), () -> {
+        FrameLayout more = ui.icon(R.drawable.lucide_ellipsis, t("更多邮件操作", "More message actions"), () -> {
             LinearLayout actions = ui.column();
-            ui.pad(actions, 14, 17, 14, 18);
-            Dialog sheet = ui.sheet(actions);
+            ui.pad(actions, 8, 8, 8, 8);
+            FlatControls.Overlay sheet = ui.sheet(actions);
             actions.addView(ui.option(t("复制正文", "Copy message body"), false, () -> { sheet.dismiss(); ui.copy(plain); }));
             actions.addView(ui.option(t("复制主题", "Copy subject"), false, () -> { sheet.dismiss(); ui.copy(ui.subject(message)); }));
             actions.addView(ui.option(t("复制发件人", "Copy sender"), false, () -> {
@@ -69,26 +68,30 @@ final class Reader {
         });
         LinearLayout buttons = ui.row();
         boolean starred = message.optBoolean("is_starred");
-        TextView star = ui.icon(starred ? "★" : "☆", starred ? t("取消星标", "Remove star") : t("添加星标", "Star"),
+        FrameLayout star = ui.icon(R.drawable.lucide_star, starred ? t("取消星标", "Remove star") : t("添加星标", "Star"),
             () -> ui.mailChange("star", id, !starred, true));
-        if (starred) star.setTextColor(ui.accent);
+        if (starred) ui.tintIcon(star, ui.gold);
         buttons.addView(star);
         buttons.addView(more);
         ui.toolbar(t("邮件", "Message"), ui::onBackPressed, buttons);
 
         LinearLayout content = ui.scroll(ui.root);
-        ui.pad(content, 16, 6, 16, 22);
-        TextView title = selectable(ui.subject(message), 26, ui.ink);
+        ui.pad(content, 10, 4, 10, 16);
+        TextView title = selectable(ui.subject(message), 19, ui.ink);
         ui.bold(title);
-        ui.pad(title, 5, 6, 5, 11);
+        ui.pad(title, 8, 5, 8, 8);
         content.addView(title);
         LinearLayout envelope = ui.column();
-        ui.pad(envelope, 15, 15, 15, 15);
-        envelope.setBackground(ui.round(ui.surface, 18));
+        ui.pad(envelope, 10, 9, 10, 9);
+        envelope.setBackground(ui.round(ui.surface, 9));
         String name = str(message, "from_name"), from = str(message, "from_addr");
         TextView sender = selectable(name.isEmpty() || name.equals(from) ? from : name + "  ·  " + from, 14, ui.ink);
         ui.bold(sender);
-        envelope.addView(sender);
+        LinearLayout senderRow = ui.row();
+        senderRow.addView(ui.providerIcon(str(message, "account_provider"), 15), new LinearLayout.LayoutParams(ui.dp(15), ui.dp(15)));
+        ui.hgap(senderRow, 6);
+        senderRow.addView(sender, new LinearLayout.LayoutParams(0, -2, 1));
+        envelope.addView(senderRow);
         String to = str(message, "to_addr");
         if (!to.isEmpty()) {
             ui.gap(envelope, 5);
@@ -114,11 +117,12 @@ final class Reader {
         controls.addView(ui.action(t("复制正文", "Copy"), ui.ink, ui.raised, () -> ui.copy(plain)));
         HorizontalScrollView scroll = new HorizontalScrollView(ui);
         scroll.setHorizontalScrollBarEnabled(false);
+        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
         scroll.addView(controls);
         content.addView(scroll);
         ui.gap(content, 9);
         body = ui.column();
-        ui.pad(body, 15, 15, 15, 16);
+        ui.pad(body, 10, 11, 10, 12);
         body.setBackground(ui.round(ui.surface, 18));
         content.addView(body, new LinearLayout.LayoutParams(-1, -2));
         if (ui.plainMode || safe == null || safe.length() == 0) {
@@ -153,7 +157,8 @@ final class Reader {
         TextView view = ui.label(text, size, color);
         view.setTextIsSelectable(true);
         view.setLineSpacing(ui.dp(3), 1f);
-        view.setHighlightColor(ui.accentWash);
+        ui.styleTextEditing(view);
+        ui.installEditingMenu(view);
         return view;
     }
 
@@ -374,8 +379,8 @@ final class Reader {
     private void inspect(String url) {
         if (!url.startsWith("https://") && !url.startsWith("http://")) return;
         LinearLayout content = ui.column();
-        ui.pad(content, 16, 17, 16, 15);
-        TextView title = ui.label(t("链接安全检查", "Link safety check"), 20, ui.ink);
+        ui.pad(content, 14, 14, 14, 12);
+        TextView title = ui.label(t("链接安全检查", "Link safety check"), 15, ui.ink);
         ui.bold(title);
         content.addView(title);
         ui.gap(content, 8);
@@ -386,7 +391,7 @@ final class Reader {
         report.addView(ui.label(t("正在检查链接…", "Checking link…"), 14, ui.muted));
         content.addView(report);
         ui.gap(content, 9);
-        Dialog sheet = ui.sheet(content);
+        FlatControls.Overlay sheet = ui.sheet(content);
         content.addView(ui.option(t("复制链接", "Copy link"), false, () -> ui.copy(url)));
         TextView open = ui.option(t("在浏览器打开", "Open in browser"), true, () -> {});
         open.setEnabled(false);
@@ -416,9 +421,6 @@ final class Reader {
             open.setEnabled(!dangerous);
             if (dangerous) open.setText(t("已拦截风险链接", "Unsafe link blocked"));
             open.setOnClickListener(v -> { sheet.dismiss(); ui.openBrowser(url); });
-            Window window = sheet.getWindow();
-            if (window != null) window.setLayout(window.getAttributes().width,
-                Math.round(ui.getResources().getDisplayMetrics().heightPixels * .72f));
         });
     }
 }

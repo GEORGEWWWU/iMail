@@ -1,7 +1,7 @@
 @echo off
 set "RUSTUP_HOME=I:\RustCache\rustup"
 set "CARGO_HOME=I:\RustCache\cargo-home"
-set "CARGO_TARGET_DIR=I:\RustCache\cargo-target"
+if not defined CARGO_TARGET_DIR set "CARGO_TARGET_DIR=I:\RustCache\cargo-target"
 set "TEMP=I:\RustCache\temp"
 set "TMP=I:\RustCache\temp"
 set "PATH=I:\RustCache\cargo-home\bin;%PATH%"
