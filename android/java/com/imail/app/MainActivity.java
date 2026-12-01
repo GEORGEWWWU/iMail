@@ -25,6 +25,7 @@ public final class MainActivity extends Activity {
     FrameLayout syncButton;
     FlatControls.Overlay overlay;
     ListView list;
+    private PullToRefresh pullToRefresh;
     LinearLayout emptyView;
     TextView empty, emptyAction;
     EditText searchField;
@@ -196,6 +197,7 @@ public final class MainActivity extends Activity {
 
     void base() {
         if (overlay != null) overlay.dismiss();
+        pullToRefresh = null;
         frame = new FrameLayout(this);
         frame.setBackgroundColor(bg);
         frame.setId(R.id.app_frame);
@@ -437,8 +439,6 @@ public final class MainActivity extends Activity {
         filterArea.setMargins(dp(8), 0, dp(8), dp(2));
         root.addView(filters, filterArea);
 
-        FrameLayout body = new FrameLayout(this);
-        body.setBackgroundColor(listBg);
         list = new ListView(this);
         list.setId(R.id.mail_list);
         list.setSelector(new ColorDrawable(Color.TRANSPARENT));
@@ -461,7 +461,10 @@ public final class MainActivity extends Activity {
             mailActions(mail.get(position), false);
             return true;
         });
-        body.addView(list, new FrameLayout.LayoutParams(-1, -1));
+        PullToRefresh body = new PullToRefresh(this, list);
+        pullToRefresh = body;
+        body.setBackgroundColor(listBg);
+        body.content.addView(list, new FrameLayout.LayoutParams(-1, -1));
         emptyView = column();
         emptyView.setGravity(Gravity.CENTER);
         pad(emptyView, 24, 16, 24, 16);
@@ -475,7 +478,7 @@ public final class MainActivity extends Activity {
         emptyAction = action(t("连接邮箱", "Connect mailbox"), onAccent, accent,
             () -> Preferences.add(this, null, null));
         emptyView.addView(emptyAction);
-        body.addView(emptyView, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        body.content.addView(emptyView, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
         emptyView.setVisibility(View.GONE);
         topButton = icon(R.drawable.lucide_arrow_up, t("回到顶部", "Back to top"), 15, 34, 34, muted, () -> list.smoothScrollToPosition(0));
         topButton.setBackground(clickable(surface, 17));
@@ -490,18 +493,6 @@ public final class MainActivity extends Activity {
                 topButton.setVisibility(first > 3 ? View.VISIBLE : View.GONE);
                 if (initialList && visible > 0 && first + visible + 12 >= size && size < total) loadList(false, true);
             }
-        });
-        final float[] down = {0f, 0f};
-        list.setOnTouchListener((v, e) -> {
-            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
-                down[0] = e.getY();
-                down[1] = list.canScrollVertically(-1) ? 0 : 1;
-            } else if (e.getActionMasked() == MotionEvent.ACTION_UP && down[1] == 1 && !list.canScrollVertically(-1)
-                && e.getY() - down[0] > dp(90)) {
-                syncNow();
-                return true;
-            }
-            return false;
         });
         root.addView(body, new LinearLayout.LayoutParams(-1, 0, 1));
         root.setFocusableInTouchMode(true);
@@ -770,14 +761,14 @@ public final class MainActivity extends Activity {
         rpc(COMMANDS, "sync", object("request", id), (value, error) -> {
             if (requestId != id) return;
             if (error != null || ((JSONArray) value).length() == 0) {
-                syncActive = false;
+                finishSync();
                 feedback(error == null ? t("请先启用邮箱", "Enable a mailbox first") : error);
                 refresh(false);
             }
         });
         handler.postDelayed(() -> {
             if (syncActive && requestId == id) {
-                syncActive = false;
+                finishSync();
                 feedback(t("同步尚未完成", "Sync has not completed"));
                 refresh(false);
             }
@@ -789,10 +780,15 @@ public final class MainActivity extends Activity {
         pendingSync.remove(str(event, "id"));
         syncFailed |= !event.optBoolean("success");
         if (pendingSync.isEmpty()) {
-            syncActive = false;
+            finishSync();
             feedback(syncFailed ? t("部分邮箱同步失败", "Some mailboxes failed to sync") : t("同步完成", "Sync complete"));
         }
         refresh(false);
+    }
+
+    private void finishSync() {
+        syncActive = false;
+        if (pullToRefresh != null) pullToRefresh.finishRefresh();
     }
 
     void openMessage(String id) {
