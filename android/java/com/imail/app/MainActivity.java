@@ -1251,7 +1251,7 @@ public final class MainActivity extends Activity {
             pad(outer, 0, 1, 0, 1);
             outer.addView(card, new LinearLayout.LayoutParams(-1, -2));
             card.setGravity(Gravity.TOP);
-            pad(card, 9, 7, 4, 7);
+            pad(card, 4, 7, 4, 7);
             card.setMinimumHeight(dp(74));
             card.setBackground(clickable(Color.TRANSPARENT, 8));
             LinearLayout.LayoutParams dotParams = new LinearLayout.LayoutParams(dp(6), dp(6));
