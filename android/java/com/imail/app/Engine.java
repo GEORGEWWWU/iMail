@@ -184,7 +184,7 @@ public final class Engine extends Application {
         MAIN.post(() -> {
             switch (str(event, "event")) {
                 case "browser":
-                    if (activity != null) activity.openBrowser(str(event, "url"));
+                    if (activity != null) OAuthDialog.show(activity, str(event, "url"));
                     break;
                 case "mail":
                     deliver(array(event, "notices"));

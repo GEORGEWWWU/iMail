@@ -29,12 +29,29 @@ public final class MailCheckJobService extends JobService {
         for (JobInfo existing : scheduler.getAllPendingJobs()) {
             if (existing.getId() == JOB_ID) return;
         }
-        JobInfo info = new JobInfo.Builder(JOB_ID, new ComponentName(context, MailCheckJobService.class))
-            .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-            .setPeriodic(PERIOD_MS)
-            .setPersisted(true)
-            .build();
-        try { scheduler.schedule(info); } catch (Exception ignored) { }
+        ComponentName service = new ComponentName(context, MailCheckJobService.class);
+        try {
+            JobInfo info = new JobInfo.Builder(JOB_ID, service)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPeriodic(PERIOD_MS)
+                .setPersisted(true)
+                .build();
+            int res = scheduler.schedule(info);
+            android.util.Log.i("iMail", "MailCheckJobService persisted schedule result=" + res);
+            if (res == JobScheduler.RESULT_SUCCESS) return;
+        } catch (Exception e) {
+            android.util.Log.w("iMail", "MailCheckJobService persisted schedule failed: " + e);
+        }
+        try {
+            JobInfo fallback = new JobInfo.Builder(JOB_ID, service)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .setPeriodic(PERIOD_MS)
+                .build();
+            int res = scheduler.schedule(fallback);
+            android.util.Log.i("iMail", "MailCheckJobService fallback schedule result=" + res);
+        } catch (Exception e) {
+            android.util.Log.w("iMail", "MailCheckJobService fallback schedule failed: " + e);
+        }
     }
 
     static void cancel(Context context) {

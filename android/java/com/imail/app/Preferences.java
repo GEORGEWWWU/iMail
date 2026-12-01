@@ -302,7 +302,7 @@ final class Preferences {
             ui.hideKeyboard();
             for (TextView view : actions) if (view != null) view.setEnabled(false);
             status.setTextColor(ui.accent);
-            status.setText(outlook ? t("请在系统浏览器完成微软授权…", "Complete Microsoft sign-in in your browser…")
+            status.setText(outlook ? t("请在弹出的微软登录页完成授权…", "Complete Microsoft sign-in in the popup…")
                 : t("正在验证邮箱连接…", "Verifying the mailbox connection…"));
             JSONObject payload = object("provider", kind, "email", email.getText().toString(), "host", host.getText().toString(),
                 "port", port.getText().toString(), "secret", password.getText().toString());
