@@ -21,7 +21,7 @@ final class Reader {
         this.id = id;
         generation = ++ui.readerGeneration;
         Boolean choice = ui.imageChoices.get(id);
-        loadImages = choice != null ? choice : !settings().optBoolean("block_remote_images_by_default", true);
+        loadImages = choice != null ? choice : true;
     }
 
     static void show(MainActivity ui, String id, boolean markRead) {
@@ -50,12 +50,16 @@ final class Reader {
     private void render(JSONObject detail) {
         JSONObject message = obj(detail, "summary");
         String plain = str(detail, "plain");
+        JSONArray safe = detail.optJSONArray("blocks");
         ui.root.removeAllViews();
         FrameLayout more = ui.icon(R.drawable.lucide_ellipsis, t("更多邮件操作", "More message actions"), () -> {
             LinearLayout actions = ui.column();
             ui.pad(actions, 8, 8, 8, 8);
             FlatControls.Overlay sheet = ui.sheet(actions);
-            actions.addView(ui.option(t("复制正文", "Copy message body"), false, () -> { sheet.dismiss(); ui.copy(plain); }));
+            if (!ui.plainMode && detail.optInt("remote") > 0) {
+                actions.addView(ui.option(loadImages ? t("关闭图片", "Hide images") : t("加载图片", "Load images"),
+                    false, () -> { sheet.dismiss(); ui.imageChoices.put(id, !loadImages); show(ui, id, false); }));
+            }
             actions.addView(ui.option(t("复制主题", "Copy subject"), false, () -> { sheet.dismiss(); ui.copy(ui.subject(message)); }));
             actions.addView(ui.option(t("复制发件人", "Copy sender"), false, () -> {
                 sheet.dismiss(); ui.copy(str(message, "from_addr"));
@@ -67,6 +71,14 @@ final class Reader {
             sheet.show();
         });
         LinearLayout buttons = ui.row();
+        if (safe != null && safe.length() > 0) {
+            FrameLayout modeBtn = ui.icon(R.drawable.lucide_file_text,
+                ui.plainMode ? t("显示富文本", "Rich text") : t("查看纯文本", "Plain text"),
+                () -> { ui.plainMode = !ui.plainMode; show(ui, id, false); });
+            if (ui.plainMode) ui.tintIcon(modeBtn, ui.blue);
+            buttons.addView(modeBtn);
+        }
+        buttons.addView(ui.icon(R.drawable.lucide_copy, t("复制正文", "Copy message body"), () -> ui.copy(plain)));
         boolean starred = message.optBoolean("is_starred");
         FrameLayout star = ui.icon(R.drawable.lucide_star, starred ? t("取消星标", "Remove star") : t("添加星标", "Star"),
             () -> ui.mailChange("star", id, !starred, true));
@@ -100,26 +112,6 @@ final class Reader {
         ui.gap(envelope, 5);
         envelope.addView(selectable(MainActivity.date(message.optLong("date_ts"), true), 12, ui.soft));
         content.addView(envelope);
-        ui.gap(content, 9);
-
-        JSONArray safe = detail.optJSONArray("blocks");
-        LinearLayout controls = ui.row();
-        if (safe != null && safe.length() > 0) {
-            controls.addView(ui.action(ui.plainMode ? t("显示富文本", "Rich text") : t("查看纯文本", "Plain text"),
-                ui.accent, ui.accentWash, () -> { ui.plainMode = !ui.plainMode; show(ui, id, false); }));
-            ui.hgap(controls, 6);
-        }
-        if (!ui.plainMode && detail.optInt("remote") > 0) {
-            controls.addView(ui.action(loadImages ? t("关闭图片", "Hide images") : t("加载图片", "Load images"),
-                ui.ink, ui.raised, () -> { ui.imageChoices.put(id, !loadImages); show(ui, id, false); }));
-            ui.hgap(controls, 6);
-        }
-        controls.addView(ui.action(t("复制正文", "Copy"), ui.ink, ui.raised, () -> ui.copy(plain)));
-        HorizontalScrollView scroll = new HorizontalScrollView(ui);
-        scroll.setHorizontalScrollBarEnabled(false);
-        scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        scroll.addView(controls);
-        content.addView(scroll);
         ui.gap(content, 9);
         body = ui.column();
         ui.pad(body, 10, 11, 10, 12);
@@ -380,9 +372,18 @@ final class Reader {
         if (!url.startsWith("https://") && !url.startsWith("http://")) return;
         LinearLayout content = ui.column();
         ui.pad(content, 14, 14, 14, 12);
+        LinearLayout titleRow = ui.row();
+        ImageView badge = new ImageView(ui);
+        badge.setImageResource(R.drawable.lucide_shield_check);
+        badge.setColorFilter(ui.muted, PorterDuff.Mode.SRC_IN);
+        badge.setVisibility(View.GONE);
+        LinearLayout.LayoutParams badgeParams = new LinearLayout.LayoutParams(ui.dp(18), ui.dp(18));
+        badgeParams.rightMargin = ui.dp(7);
+        titleRow.addView(badge, badgeParams);
         TextView title = ui.label(t("链接安全检查", "Link safety check"), 15, ui.ink);
         ui.bold(title);
-        content.addView(title);
+        titleRow.addView(title);
+        content.addView(titleRow);
         ui.gap(content, 8);
         TextView address = selectable(url, 13, ui.muted);
         content.addView(address);
@@ -402,12 +403,19 @@ final class Reader {
             if (!sheet.isShowing() || !active()) return;
             report.removeAllViews();
             if (error != null) {
+                badge.setImageResource(R.drawable.lucide_x);
+                badge.setColorFilter(ui.danger, PorterDuff.Mode.SRC_IN);
+                badge.setVisibility(View.VISIBLE);
                 report.addView(ui.label(error, 14, ui.danger));
                 return;
             }
             JSONObject result = (JSONObject) value;
             String level = str(result, "level");
             boolean dangerous = "Dangerous".equals(level);
+            boolean caution = "Caution".equals(level);
+            badge.setImageResource(dangerous ? R.drawable.lucide_x : R.drawable.lucide_shield_check);
+            badge.setColorFilter(dangerous ? ui.danger : (caution ? ui.gold : ui.accent), PorterDuff.Mode.SRC_IN);
+            badge.setVisibility(View.VISIBLE);
             TextView summary = ui.label(str(result, zh() ? "zh" : "en"), 15, dangerous ? ui.danger : ui.ink);
             ui.bold(summary);
             report.addView(summary);

@@ -66,8 +66,6 @@ final class Preferences {
             i -> patch(ui, "theme", modes[i], true));
         choiceRow(ui, appearance, t("语言", "Language"), new String[]{"简体中文", "English"}, zh() ? 0 : 1,
             i -> patch(ui, "locale", i == 0 ? "ZhCn" : "EnUs", true));
-        toggle(ui, appearance, t("默认阻止远程图片", "Block remote images"), s.optBoolean("block_remote_images_by_default"),
-            enabled -> patch(ui, "block_remote_images_by_default", enabled, false));
         toggle(ui, appearance, t("低性能模式", "Low performance mode"), s.optBoolean("low_performance_mode"),
             enabled -> patch(ui, "low_performance_mode", enabled, false));
 
