@@ -745,8 +745,10 @@ public final class MainActivity extends Activity {
             if (reset) mail.clear();
             for (int i = 0; i < messages.length(); i++) mail.add(item(messages, i));
             adapter.notifyDataSetChanged();
-            if (reset) list.setSelectionFromTop(retainPosition ? Math.min(Math.max(0, mail.size() - 1), pos) : 0,
-                retainPosition ? top : 0);
+            if (reset && !mail.isEmpty()) {
+                int position = retainPosition ? Math.max(0, Math.min(pos, mail.size() - 1)) : 0;
+                list.setSelectionFromTop(position, retainPosition ? top : 0);
+            }
             initialList = true;
             if (mail.isEmpty()) {
                 emptyView.setVisibility(View.VISIBLE);
@@ -1223,7 +1225,9 @@ public final class MainActivity extends Activity {
     private final class MailAdapter extends BaseAdapter {
         @Override public int getCount() { return mail.size(); }
         @Override public JSONObject getItem(int i) { return mail.get(i); }
-        @Override public long getItemId(int i) { return str(getItem(i), "id").hashCode(); }
+        @Override public long getItemId(int i) {
+            return i >= 0 && i < getCount() ? str(getItem(i), "id").hashCode() : AdapterView.INVALID_ROW_ID;
+        }
         @Override public boolean hasStableIds() { return true; }
         @Override public View getView(int index, View convert, ViewGroup parent) {
             MailRow holder;
