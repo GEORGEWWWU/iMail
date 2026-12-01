@@ -103,6 +103,10 @@ public final class MainActivity extends Activity {
             rpc(COMMANDS, "resume", object(), (value, error) -> { if (error != null) feedback(error); });
             refresh(false);
             manageBackground(this);
+            if (coldStartSyncPending) {
+                coldStartSyncPending = false;
+                if (hasEnabledAccounts()) syncNow();
+            }
         }
     }
 

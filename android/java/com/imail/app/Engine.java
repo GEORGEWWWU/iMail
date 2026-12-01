@@ -33,6 +33,7 @@ public final class Engine extends Application {
     static MainActivity activity;
     static JSONObject state = new JSONObject();
     static String startupError;
+    static boolean coldStartSyncPending;
     private static final String KEY_ALIAS = "iMail-vault-aes";
     private static native byte[] nativeRequest(byte[] payload);
 
@@ -43,6 +44,7 @@ public final class Engine extends Application {
             System.loadLibrary("imail_android");
             call("init", object("path", new File(getFilesDir(), "mail").getAbsolutePath()));
             refreshState();
+            coldStartSyncPending = true;
         } catch (Exception | UnsatisfiedLinkError e) {
             startupError = e.getMessage();
         }
@@ -193,6 +195,7 @@ public final class Engine extends Application {
                     break;
                 case "sync":
                     if (activity != null) activity.syncCompleted(event);
+                    MailCheckJobService.onSyncEvent(event);
                     break;
                 default: break;
             }
@@ -290,12 +293,14 @@ public final class Engine extends Application {
     static void manageBackground(Context context) {
         Intent intent = new Intent(context, SyncService.class);
         if (hasEnabledAccounts()) {
+            MailCheckJobService.schedule(context);
             if (activity == null || !activity.isVisible || SyncService.running) return;
             try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
                 else context.startService(intent);
             } catch (IllegalStateException | SecurityException ignored) { }
         } else {
+            MailCheckJobService.cancel(context);
             context.stopService(intent);
         }
     }

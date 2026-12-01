@@ -31,4 +31,12 @@ public final class SyncService extends Service {
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }
+
+    @Override public void onTaskRemoved(Intent rootIntent) {
+        super.onTaskRemoved(rootIntent);
+        if (startupError == null && hasEnabledAccounts()) {
+            MailCheckJobService.schedule(this);
+            rpc(COMMANDS, "resume", object(), (result, error) -> { });
+        }
+    }
 }

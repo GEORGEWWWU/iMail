@@ -6,6 +6,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <application android:name=".Engine" android:label="iMail" android:icon="@drawable/imail"
         android:allowBackup="false" android:extractNativeLibs="false" android:theme="@style/AppTheme"
         android:usesCleartextTraffic="false" android:supportsRtl="true">
@@ -21,5 +22,8 @@
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
                 android:value="Continuous receipt for connected mailboxes over IMAP IDLE or polling." />
         </service>
+        <service android:name=".MailCheckJobService"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="false" />
     </application>
 </manifest>
