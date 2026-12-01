@@ -197,6 +197,7 @@ public final class Engine extends Application {
                 case "sync":
                     if (activity != null) activity.syncCompleted(event);
                     MailCheckJobService.onSyncEvent(event);
+                    MailWakeReceiver.onSyncEvent(event);
                     break;
                 default: break;
             }
@@ -295,6 +296,7 @@ public final class Engine extends Application {
         Intent intent = new Intent(context, SyncService.class);
         if (hasEnabledAccounts()) {
             MailCheckJobService.schedule(context);
+            MailWakeReceiver.schedule(context, 60_000L);
             if (activity == null || !activity.isVisible || SyncService.running) return;
             try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
@@ -302,6 +304,7 @@ public final class Engine extends Application {
             } catch (IllegalStateException | SecurityException ignored) { }
         } else {
             MailCheckJobService.cancel(context);
+            MailWakeReceiver.cancel(context);
             context.stopService(intent);
         }
     }

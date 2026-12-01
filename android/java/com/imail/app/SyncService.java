@@ -24,6 +24,7 @@ public final class SyncService extends Service {
             stopSelf(id);
             return START_NOT_STICKY;
         }
+        MailWakeReceiver.schedule(this, 60_000L);
         rpc(COMMANDS, "resume", object(), (result, error) -> {
             if (error != null) stopSelf(id);
         });
@@ -36,6 +37,7 @@ public final class SyncService extends Service {
         super.onTaskRemoved(rootIntent);
         if (startupError == null && hasEnabledAccounts()) {
             MailCheckJobService.schedule(this);
+            MailWakeReceiver.schedule(this, 15_000L);
             rpc(COMMANDS, "resume", object(), (result, error) -> { });
         }
     }
