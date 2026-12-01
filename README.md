@@ -74,7 +74,11 @@
 
 ## 安卓版
 
-`dist/iMail-Android-universal.apk` 支持 Android 6.0（API 23）及以上的 ARM 手机，包含 arm64-v8a 和 armeabi-v7a。安卓端使用与桌面版一致的控件样式及 Android Keystore，邮件同步、搜索和安全阅读复用 Rust 核心。Gmail 使用应用专用密码，Outlook 使用系统浏览器进行 Microsoft 授权。
+**iMail for Android** 是一款以 Rust 核心驱动、极致轻量且零广告的极简多账号邮件客户端，支持实时收信、正文秒开与链接安全审查，**基于 Android 16（API 36）开发，最低兼容 Android 6.0（API 23）**。
+
+![iMail for Android](screenshots/android-showcase-16x9.png)
+
+`dist/iMail-Android-universal.apk` 包含 arm64-v8a 和 armeabi-v7a 双架构，使用与桌面版一致的平面美学及 Android Keystore 凭据加密，邮件同步、FTS5 搜索与安全阅读全面复用 Rust 核心。Gmail 使用应用专用密码，Outlook 支持应用内授权页一键完成 Microsoft 登录。
 
 需要 JDK 17、Android SDK 36、Build Tools 36.0.0、NDK r27c 和 Rust Android 目标。首次配置 Rust 目标时运行以下命令。
 
