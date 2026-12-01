@@ -39,7 +39,9 @@ public final class MainActivity extends Activity {
     boolean isVisible, dark, syncFailed, loading, plainMode, initialList, syncActive;
     int bg, listBg, surface, raised, field, hover, selected, scrim, ink, muted, soft, accent, accentPressed, accentWash, onAccent, danger, blue, gold;
     int generation, readerGeneration, total, requestId, savedListPosition, savedListTop;
-    View banner, statusToast;
+    View statusToast;
+    private String pendingPreview;
+    private android.media.MediaPlayer audition;
     FrameLayout topButton;
     boolean searchOpen;
     private final Runnable changed = () -> refresh(false);
@@ -48,6 +50,7 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         Engine.activity = this;
+        setVolumeControlStream(android.media.AudioManager.STREAM_MUSIC);
         if (saved != null) {
             folder = saved.getString("folder", "inbox");
             filter = saved.getString("filter", "");
@@ -105,9 +108,7 @@ public final class MainActivity extends Activity {
     @Override protected void onStop() {
         super.onStop();
         isVisible = false;
-        if (startupError == null && !settings().optBoolean("minimize_to_tray_on_close")) {
-            rpc(COMMANDS, "pause", object(), (value, error) -> {});
-        }
+        stopAudition();
     }
 
     @Override protected void onDestroy() {
@@ -188,7 +189,6 @@ public final class MainActivity extends Activity {
             });
             frame.requestApplyInsets();
         }
-        banner = null;
         statusToast = null;
     }
 
@@ -1057,35 +1057,84 @@ public final class MainActivity extends Activity {
     }
 
     void askNotificationPermission() {
-        if (Build.VERSION.SDK_INT >= 33 && !notificationPermission()) {
+        if (Build.VERSION.SDK_INT >= 33 && !notificationPermission())
             requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 52);
+        else if (Build.VERSION.SDK_INT >= 24 && !getSystemService(android.app.NotificationManager.class).areNotificationsEnabled())
+            notificationSettings(null);
+    }
+
+    private void stopAudition() {
+        if (audition != null) {
+            audition.release();
+            audition = null;
         }
     }
 
-    void mailBanner(String subject, String from, String id) {
-        if (frame == null || isFinishing()) return;
-        if (banner != null) frame.removeView(banner);
-        LinearLayout box = column();
-        box.setBackground(clickable(surface, 10));
-        if (!settings().optBoolean("low_performance_mode")) box.setElevation(dp(10));
-        pad(box, 17, 12, 17, 14);
-        TextView heading = label(t("新邮件", "New mail") + "  ·  " + from, 12, accent);
-        bold(heading);
-        box.addView(heading);
-        gap(box, 6);
-        TextView body = label(subject, 16, ink);
-        body.setMaxLines(2);
-        body.setEllipsize(TextUtils.TruncateAt.END);
-        box.addView(body);
-        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP);
-        p.setMargins(dp(15), dp(8), dp(15), 0);
-        frame.addView(box, p);
-        banner = box;
-        box.setOnClickListener(v -> { frame.removeView(box); if (!id.isEmpty()) openMessage(id); });
-        handler.postDelayed(() -> {
-            if (box.getParent() instanceof FrameLayout) ((FrameLayout) box.getParent()).removeView(box);
-            if (banner == box) banner = null;
-        }, 4000);
+    void auditionSound(String sound) {
+        stopAudition();
+        try {
+            audition = new android.media.MediaPlayer();
+            audition.setAudioAttributes(new android.media.AudioAttributes.Builder()
+                .setUsage(android.media.AudioAttributes.USAGE_MEDIA)
+                .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+            audition.setDataSource(this, soundUri(sound));
+            audition.setOnPreparedListener(player -> { if (player == audition) player.start(); });
+            audition.setOnCompletionListener(player -> { if (player == audition) stopAudition(); });
+            audition.setOnErrorListener((player, what, extra) -> {
+                if (player == audition) {
+                    stopAudition();
+                    feedback(t("无法播放提示音", "Could not play this sound"));
+                }
+                return true;
+            });
+            audition.prepareAsync();
+        } catch (java.io.IOException | RuntimeException error) {
+            stopAudition();
+            feedback(t("无法播放提示音", "Could not play this sound"));
+        }
+    }
+
+    void notificationSettings(String channel) {
+        Intent intent;
+        if (Build.VERSION.SDK_INT >= 26) {
+            intent = new Intent(channel == null ? android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS :
+                android.provider.Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS)
+                .putExtra(android.provider.Settings.EXTRA_APP_PACKAGE, getPackageName());
+            if (channel != null) intent.putExtra(android.provider.Settings.EXTRA_CHANNEL_ID, channel);
+        } else intent = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", getPackageName(), null));
+        startActivity(intent);
+    }
+
+    void previewNotification(String sound) {
+        if (!notificationPermission()) {
+            pendingPreview = sound;
+            askNotificationPermission();
+            return;
+        }
+        android.app.NotificationManager manager = getSystemService(android.app.NotificationManager.class);
+        if (Build.VERSION.SDK_INT >= 24 && !manager.areNotificationsEnabled()) { notificationSettings(null); return; }
+        String channel = mailChannel(sound);
+        if (Build.VERSION.SDK_INT >= 26 && manager.getNotificationChannel(channel).getImportance() == 0) {
+            notificationSettings(channel);
+            return;
+        }
+        postMail(object("subject", t("新邮件通知预览", "New mail preview"), "from", "iMail",
+            "snippet", t("这是一条测试通知", "This is a test notification")), sound, true);
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        if (request != 52) return;
+        String sound = pendingPreview;
+        pendingPreview = null;
+        if (notificationPermission()) {
+            if (sound != null) previewNotification(sound);
+        } else if (results.length > 0) {
+            confirm(t("系统通知权限", "Notification permission"), t("允许 iMail 发送通知后即可显示新邮件横幅。",
+                "Allow iMail notifications to show new mail banners."), t("系统设置", "System settings"),
+                () -> notificationSettings(null));
+        }
     }
 
     static String date(long epoch, boolean full) {

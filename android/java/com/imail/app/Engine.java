@@ -6,7 +6,8 @@ import android.content.*;
 import android.content.pm.PackageManager;
 import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
-import android.media.MediaPlayer;
+import android.media.AudioManager;
+import android.provider.Settings;
 import android.net.Uri;
 import android.os.*;
 import android.security.keystore.KeyGenParameterSpec;
@@ -27,13 +28,12 @@ public final class Engine extends Application {
     static final ExecutorService COMMANDS = Executors.newSingleThreadExecutor();
     static final String MAIL_CHANNEL = "new-mail";
     static final String SERVICE_CHANNEL = "mail-sync";
-    static final String[] SOUNDS = {"gmail", "outlook", "apple_mail", "teams", "google_pizzicato"};
+    static final String[] SOUNDS = {"gmail", "outlook", "apple_mail", "teams", "google_pizzicato", "system"};
     static Engine instance;
     static MainActivity activity;
     static JSONObject state = new JSONObject();
     static String startupError;
     private static final String KEY_ALIAS = "iMail-vault-aes";
-    private static MediaPlayer player;
     private static native byte[] nativeRequest(byte[] payload);
 
     @Override public void onCreate() {
@@ -208,9 +208,6 @@ public final class Engine extends Application {
     static void channels() {
         if (Build.VERSION.SDK_INT < 26) return;
         NotificationManager manager = instance.getSystemService(NotificationManager.class);
-        NotificationChannel mail = new NotificationChannel(MAIL_CHANNEL, t("新邮件", "New mail"), NotificationManager.IMPORTANCE_HIGH);
-        mail.setSound(null, null);
-        manager.createNotificationChannel(mail);
         NotificationChannel sync = new NotificationChannel(SERVICE_CHANNEL, t("后台收信", "Background mail"), NotificationManager.IMPORTANCE_LOW);
         sync.setShowBadge(false);
         manager.createNotificationChannel(sync);
@@ -228,65 +225,59 @@ public final class Engine extends Application {
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
-    private static void deliver(JSONArray items) {
-        JSONObject settings = settings();
-        boolean sounded = false;
-        if (settings.optBoolean("notifications_enabled", true) && notificationPermission()) {
-            channels();
-            NotificationManager notifications = instance.getSystemService(NotificationManager.class);
-            if (Build.VERSION.SDK_INT < 24 || notifications.areNotificationsEnabled()) {
-                NotificationChannel channel = Build.VERSION.SDK_INT >= 26 ? notifications.getNotificationChannel(MAIL_CHANNEL) : null;
-                if (channel == null || channel.getImportance() != NotificationManager.IMPORTANCE_NONE) {
-                    for (int i = 0; i < items.length(); i++) {
-                        JSONObject item = item(items, i);
-                        String id = str(item, "id");
-                        String subject = str(item, "subject");
-                        String from = str(item, "from");
-                        if (from.isEmpty()) from = str(item, "address");
-                        Notification.Builder builder = notification(MAIL_CHANNEL).setSmallIcon(R.drawable.ic_mail)
-                            .setColor(0xff168a5b).setContentTitle(subject).setContentText(from + " · " + str(item, "snippet"))
-                            .setStyle(new Notification.BigTextStyle().bigText(str(item, "snippet")))
-                            .setContentIntent(openMail(id)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE)
-                            .setCategory(Notification.CATEGORY_EMAIL).setPriority(Notification.PRIORITY_HIGH);
-                        String avatar = str(item, "avatar");
-                        if (!avatar.isEmpty()) builder.setLargeIcon(BitmapFactory.decodeFile(avatar));
-                        notifications.notify("mail:" + id, 2, builder.build());
-                    }
-                    if (items.length() > 0 && settings.optBoolean("notification_sound_enabled", true)) {
-                        playSound(str(settings, "notification_sound_id"), settings.optInt("notification_sound_volume", 50));
-                        sounded = true;
-                    }
-                }
+    static String mailChannel(String sound) {
+        String tone = Arrays.asList(SOUNDS).contains(sound) ? sound : "silent";
+        String id = MAIL_CHANNEL + "-" + tone;
+        if (Build.VERSION.SDK_INT >= 26) {
+            NotificationManager manager = instance.getSystemService(NotificationManager.class);
+            NotificationChannel legacy = manager.getNotificationChannel(MAIL_CHANNEL);
+            if (legacy != null && legacy.getImportance() == NotificationManager.IMPORTANCE_NONE) return MAIL_CHANNEL;
+            if (manager.getNotificationChannel(id) == null) {
+                String name = t("新邮件", "New mail") + " · " + tone;
+                NotificationChannel channel = new NotificationChannel(id, name,
+                    legacy == null ? NotificationManager.IMPORTANCE_HIGH : legacy.getImportance());
+                channel.setSound(soundUri(sound), new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+                manager.createNotificationChannel(channel);
             }
         }
-        if (activity != null && activity.isVisible && settings.optBoolean("desktop_notification_enabled", true)
-            && items.length() > 0) {
-            JSONObject latest = item(items, items.length() - 1);
-            activity.mailBanner(str(latest, "subject"), str(latest, "from"), str(latest, "id"));
-            if (!sounded && settings.optBoolean("desktop_notification_sound_enabled", true))
-                playSound(str(settings, "notification_sound_id"), settings.optInt("notification_sound_volume", 50));
-        }
+        return id;
     }
 
-    static void playSound(String id, int volume) {
-        if (volume <= 0) return;
-        boolean found = Arrays.asList(SOUNDS).contains(id);
-        if (!found) id = "gmail";
-        if (player != null) { player.release(); player = null; }
-        try (android.content.res.AssetFileDescriptor file = instance.getAssets().openFd("sounds/" + id + ".wav")) {
-            MediaPlayer sound = new MediaPlayer();
-            player = sound;
-            sound.setAudioAttributes(new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_NOTIFICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
-            sound.setDataSource(file.getFileDescriptor(), file.getStartOffset(), file.getLength());
-            float gain = Math.min(volume, 100) / 100f;
-            sound.setVolume(gain, gain);
-            sound.setOnCompletionListener(p -> { if (player == p) { p.release(); player = null; } });
-            sound.setOnPreparedListener(MediaPlayer::start);
-            sound.prepareAsync();
-        } catch (Exception ignored) {
-            if (player != null) { player.release(); player = null; }
-        }
+    static Uri soundUri(String sound) {
+        if ("system".equals(sound)) return Settings.System.DEFAULT_NOTIFICATION_URI;
+        if (!Arrays.asList(SOUNDS).contains(sound)) return null;
+        return Uri.parse("android.resource://" + instance.getPackageName() + "/raw/" + sound);
+    }
+
+    static String selectedSound() {
+        if (!settings().optBoolean("notification_sound_enabled", true)) return "";
+        String sound = str(settings(), "notification_sound_id");
+        return Arrays.asList(SOUNDS).contains(sound) ? sound : SOUNDS[0];
+    }
+
+    static void postMail(JSONObject item, String sound, boolean preview) {
+        NotificationManager manager = instance.getSystemService(NotificationManager.class);
+        if (!notificationPermission() || (Build.VERSION.SDK_INT >= 24 && !manager.areNotificationsEnabled())) return;
+        String id = str(item, "id");
+        String from = str(item, "from");
+        if (from.isEmpty()) from = str(item, "address");
+        String snippet = str(item, "snippet");
+        Notification.Builder builder = notification(mailChannel(sound)).setSmallIcon(R.drawable.ic_mail)
+            .setColor(0xff168a5b).setContentTitle(str(item, "subject")).setContentText(from + " · " + snippet)
+            .setStyle(new Notification.BigTextStyle().bigText(snippet))
+            .setContentIntent(openMail(id)).setAutoCancel(true).setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setCategory(Notification.CATEGORY_EMAIL).setPriority(Notification.PRIORITY_HIGH);
+        if (Build.VERSION.SDK_INT < 26) builder.setSound(soundUri(sound), AudioManager.STREAM_MUSIC);
+        String avatar = str(item, "avatar");
+        if (!avatar.isEmpty()) builder.setLargeIcon(BitmapFactory.decodeFile(avatar));
+        if (preview && Build.VERSION.SDK_INT >= 26) builder.setTimeoutAfter(10000);
+        manager.notify(preview ? "preview" : "mail:" + id, 2, builder.build());
+    }
+
+    private static void deliver(JSONArray items) {
+        if (!settings().optBoolean("notifications_enabled", true)) return;
+        for (int i = 0; i < items.length(); i++) postMail(item(items, i), selectedSound(), false);
     }
 
     static void manageBackground(Context context) {
@@ -294,7 +285,8 @@ public final class Engine extends Application {
         boolean hasEnabled = false;
         for (int i = 0; i < accounts.length(); i++) hasEnabled |= item(accounts, i).optBoolean("enabled");
         Intent intent = new Intent(context, SyncService.class);
-        if (settings().optBoolean("minimize_to_tray_on_close") && hasEnabled) {
+        if (hasEnabled) {
+            if (activity == null || !activity.isVisible || SyncService.running) return;
             try {
                 if (Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent);
                 else context.startService(intent);

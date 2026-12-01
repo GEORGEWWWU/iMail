@@ -17,11 +17,16 @@ final class Preferences {
     private static final String RELEASES = "https://github.com/GEORGEWWWU/iMail/releases";
 
     static void show(MainActivity ui) {
+        ScrollView previous = ui.root == null ? null : ui.root.findViewWithTag("settings-scroll");
+        int offset = previous == null ? 0 : previous.getScrollY();
         ui.page = "settings";
         ui.base();
         ui.toolbar(t("设置", "Settings"), ui::onBackPressed, null);
         LinearLayout content = ui.scroll(ui.root);
         ui.pad(content, 10, 4, 10, 16);
+        ScrollView scroll = (ScrollView) content.getParent();
+        scroll.setTag("settings-scroll");
+        if (offset > 0) scroll.post(() -> scroll.scrollTo(0, offset));
         JSONObject s = settings();
         JSONArray counts = array(state, "counts");
         LinearLayout stats = card(ui, content, t("收件概览", "Mail activity"));
@@ -33,6 +38,8 @@ final class Preferences {
         stats.addView(metrics);
         TextView statistic = ui.label("", 13, ui.muted);
         stats.addView(statistic);
+        FrameLayout chart = new FrameLayout(ui);
+        stats.addView(chart, new LinearLayout.LayoutParams(-1, ui.dp(90)));
         rpc(COMMANDS, "stats", object(), (data, error) -> {
             if (error != null || !"settings".equals(ui.page) || !statistic.isAttachedToWindow()) return;
             JSONArray days = array((JSONObject) data, "days");
@@ -40,7 +47,7 @@ final class Preferences {
             for (int i = Math.max(0, days.length() - 7); i < days.length(); i++) week += item(days, i).optInt("count");
             statistic.setText(t("今日收到 " + today + " 封 · 近 7 天 " + week + " 封", today + " today · " + week + " in 7 days"));
             Heatmap heatmap = new Heatmap(ui, days, statistic);
-            stats.addView(heatmap, new LinearLayout.LayoutParams(-1, ui.dp(90)));
+            chart.addView(heatmap, new FrameLayout.LayoutParams(-1, -1));
         });
 
         LinearLayout accounts = card(ui, content, t("邮箱账号", "Mailboxes"));
@@ -68,51 +75,22 @@ final class Preferences {
         int[] poll = {15, 30, 60, 180};
         int checkedPoll = java.util.Arrays.binarySearch(poll, s.optInt("default_poll_interval_secs", 30));
         choiceRow(ui, sync, t("轮询兜底间隔", "Fallback polling interval"), new String[]{"15 s", "30 s", "60 s", "3 min"},
-            checkedPoll < 0 ? 1 : checkedPoll, i -> patch(ui, "default_poll_interval_secs", poll[i], true));
-        toggle(ui, sync, t("退出界面后继续收信", "Keep receiving in background"), s.optBoolean("minimize_to_tray_on_close"),
-            enabled -> {
-                patch(ui, "minimize_to_tray_on_close", enabled, false);
-                if (enabled) ui.askNotificationPermission();
-            });
-        toggle(ui, sync, t("开机后启动后台收信", "Start receiving after boot"), s.optBoolean("auto_start_enabled"),
-            enabled -> {
-                JSONObject patch = enabled ? object("auto_start_enabled", true, "minimize_to_tray_on_close", true)
-                    : object("auto_start_enabled", false);
-                save(ui, patch, enabled);
-            });
+            checkedPoll < 0 ? 1 : checkedPoll, i -> patch(ui, "default_poll_interval_secs", poll[i], false));
         toggle(ui, sync, t("系统新邮件通知", "System mail notifications"), s.optBoolean("notifications_enabled"),
             enabled -> { patch(ui, "notifications_enabled", enabled, false); if (enabled) ui.askNotificationPermission(); });
-        toggle(ui, sync, t("应用内新邮件提醒", "In-app mail banners"), s.optBoolean("desktop_notification_enabled"),
-            enabled -> patch(ui, "desktop_notification_enabled", enabled, false));
-        toggle(ui, sync, t("应用内提示音", "In-app banner sound"), s.optBoolean("desktop_notification_sound_enabled"),
-            enabled -> patch(ui, "desktop_notification_sound_enabled", enabled, false));
         toggle(ui, sync, t("系统通知提示音", "Play notification sound"), s.optBoolean("notification_sound_enabled"),
             enabled -> patch(ui, "notification_sound_enabled", enabled, false));
-        String[] names = {"Gmail / Google", "Outlook", "Apple Mail", "Microsoft Chime", "Google Pizzicato"};
+        String[] names = {"Gmail / Google", "Outlook", "Apple Mail", "Microsoft Chime", "Google Pizzicato", t("系统默认", "System default")};
         String sound = str(s, "notification_sound_id");
         int i = java.util.Arrays.asList(SOUNDS).indexOf(sound);
         choiceRow(ui, sync, t("提示音", "Sound"), names, Math.max(i, 0), index -> {
-            playSound(SOUNDS[index], settings().optInt("notification_sound_volume", 50));
-            patch(ui, "notification_sound_id", SOUNDS[index], true);
+            patch(ui, "notification_sound_id", SOUNDS[index], false);
+            ui.auditionSound(SOUNDS[index]);
         });
-        LinearLayout volumeRow = ui.row();
-        TextView volumeTitle = ui.label(t("音量", "Volume"), 13, ui.ink);
-        volumeRow.addView(volumeTitle);
-        int value = s.optInt("notification_sound_volume", 50);
-        TextView percent = ui.label(value + "%", 12, ui.muted);
-        FlatControls.Slider volume = new FlatControls.Slider(ui, t("音量", "Volume"), value, (progress, finished) -> {
-            percent.setText(progress + "%");
-            if (finished) patch(ui, "notification_sound_volume", progress, false);
-        });
-        volumeRow.addView(volume, new LinearLayout.LayoutParams(0, ui.dp(36), 1));
-        percent.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
-        volumeRow.addView(percent, new LinearLayout.LayoutParams(ui.dp(36), -2));
-        sync.addView(volumeRow);
-        row(ui, sync, t("预览新邮件提醒", "Preview new mail banner"), "", () -> {
-            ui.mailBanner(t("这是一条新邮件提醒", "This is a new mail preview"), "iMail", "");
-            if (settings().optBoolean("desktop_notification_sound_enabled"))
-                playSound(str(settings(), "notification_sound_id"), settings().optInt("notification_sound_volume", 50));
-        });
+        row(ui, sync, t("试听提示音", "Preview sound"), "", () -> ui.auditionSound(str(settings(), "notification_sound_id")));
+        row(ui, sync, t("系统横幅设置", "System banner settings"), "", () ->
+            ui.notificationSettings(notificationPermission() ? mailChannel(selectedSound()) : null));
+        row(ui, sync, t("预览系统通知", "Preview system notification"), "", () -> ui.previewNotification(selectedSound()));
 
         LinearLayout maintenance = card(ui, content, t("数据与维护", "Data and maintenance"));
         row(ui, maintenance, t("本地数据库", "Local database"),
@@ -414,11 +392,18 @@ final class Preferences {
         ui.pad(button, 7, 0, 7, 0);
         button.setMinimumHeight(ui.dp(28));
         button.setBackground(ui.clickable(ui.field, 6));
-        button.addView(ui.label(values[index], 12, ui.ink));
+        TextView value = ui.label(values[index], 12, ui.ink);
+        button.addView(value);
+        button.setTag(index);
         ui.hgap(button, 6);
         button.addView(ui.glyph(R.drawable.lucide_chevron_down, 12, ui.muted),
             new LinearLayout.LayoutParams(ui.dp(12), ui.dp(12)));
-        Runnable choose = () -> ui.choices(name, values, index, button, selected);
+        Runnable choose = () -> ui.choices(name, values, (Integer) button.getTag(), button, choice -> {
+            button.setTag(choice);
+            value.setText(values[choice]);
+            button.setContentDescription(name + " · " + values[choice]);
+            selected.accept(choice);
+        });
         button.setContentDescription(name + " · " + values[index]);
         button.setOnClickListener(v -> choose.run());
         row.setOnClickListener(v -> choose.run());
@@ -451,7 +436,7 @@ final class Preferences {
                 if (problem != null || ui.isDestroyed()) return;
                 state = (JSONObject) result;
                 ui.updateAccounts();
-                manageBackground(ui);
+                if (!"settings".equals(op)) manageBackground(ui);
                 if ("reset".equals(op) || "clear_cache".equals(op)) ui.imageChoices.clear();
                 if (rerender || "inbox".equals(ui.page)) ui.refresh(rerender);
             });

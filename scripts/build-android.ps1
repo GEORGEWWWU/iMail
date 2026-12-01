@@ -30,13 +30,13 @@ $source = Join-Path $root "android"
 $classes = Join-Path $work "classes"
 $zipRoot = Join-Path $work "package"
 $resources = Join-Path $work "res"
-$assets = Join-Path $zipRoot "assets"
+$raw = Join-Path $resources "raw"
 $version = [regex]::Match((Get-Content "$root/Cargo.toml" -Raw), '(?m)^version = "([^"]+)"').Groups[1].Value
 $versionParts = $version.Split('.')
 $versionCode = 10000 * [int]$versionParts[0] + 100 * [int]$versionParts[1] + [int]$versionParts[2]
-New-Item -ItemType Directory -Force $work,$dist,$classes,$zipRoot,$assets,"$resources/drawable-nodpi","$resources/values" | Out-Null
+New-Item -ItemType Directory -Force $work,$dist,$classes,$zipRoot,$raw,"$resources/drawable-nodpi","$resources/values" | Out-Null
 Get-ChildItem $classes -Filter "*.class" -Recurse | Remove-Item
-foreach ($directory in @("$resources/drawable-nodpi", "$resources/values")) {
+foreach ($directory in @("$resources/drawable-nodpi", "$resources/values", $raw)) {
     Get-ChildItem -LiteralPath $directory -File | Remove-Item
 }
 Copy-Item "$root/assets/imail-icon-256.png" "$resources/drawable-nodpi/imail.png" -Force
@@ -53,7 +53,7 @@ foreach ($icon in Get-ChildItem "$root/assets/providers/*.svg") {
 "@
     Set-Content -Encoding utf8 "$resources/drawable-nodpi/provider_$($icon.BaseName).xml" $vector
 }
-Copy-Item "$root/assets/sounds" $assets -Force -Recurse
+Copy-Item "$root/assets/sounds/*.wav" $raw -Force
 
 $architectures = @(@{ Target="aarch64-linux-android"; Abi="arm64-v8a"; Clang="aarch64-linux-android23" })
 if (!$Arm64Only) {
@@ -82,7 +82,7 @@ try {
     & "$tools/d8.bat" --release --min-api 23 --lib $jar --output $zipRoot @classFiles
     Push-Location $zipRoot
     try {
-        $packageFiles = @("classes.dex") + @(Get-ChildItem assets -Recurse -File | ForEach-Object { Resolve-Path $_.FullName -Relative }) +
+        $packageFiles = @("classes.dex") +
             @($architectures | ForEach-Object { "lib/$($_.Abi)/libimail_android.so" })
         $packageFiles = @($packageFiles | ForEach-Object { ($_ -replace '^\.\\','').Replace('\','/') })
         & "$Jdk/bin/jar.exe" uf0 "$work/unsigned.apk" @packageFiles
