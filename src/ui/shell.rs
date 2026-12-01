@@ -4621,7 +4621,10 @@ impl IMailApp {
                                                                         let res = task.await.map_err(anyhow::Error::from).and_then(|r| r);
                                                                         let _ = view.update(cx, |this, cx| {
                                                                             match res {
-                                                                                Ok(dest) => this.show_toast(true, format!("附件已保存: {}", dest.display()), cx),
+                                                                                Ok(dest) => {
+                                                                                    let _ = platform_windows::reveal_in_explorer(&dest);
+                                                                                    this.show_toast(true, format!("附件已保存: {}", dest.display()), cx);
+                                                                                }
                                                                                 Err(err) => this.show_toast(false, format!("下载附件失败: {err}"), cx),
                                                                             }
                                                                             cx.notify();

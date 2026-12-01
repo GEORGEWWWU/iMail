@@ -440,6 +440,25 @@ pub fn set_auto_start_enabled(enabled: bool, silent: bool) -> Result<()> {
     }
 }
 
+/// Opens Windows Explorer to the parent directory and highlights the saved file.
+pub fn reveal_in_explorer(path: &std::path::Path) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let arg = format!("/select,\"{}\"", path.display());
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.raw_arg(arg).creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn()?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 /// Opens a local file with the user's default Windows application via `ShellExecuteW`.
 pub fn open_local_file(path: &std::path::Path) -> Result<()> {
     if !path.is_file() {

@@ -206,9 +206,14 @@ final class Reader {
                 final String finalType = type;
                 WORK.execute(() -> {
                     String err = saveAttachmentToDownloads(src, finalName, finalType);
-                    MAIN.post(() -> ui.feedback(err == null
-                        ? t("已保存到下载/iMail/" + finalName, "Saved to Downloads/iMail/" + finalName)
-                        : t("保存失败：", "Save failed: ") + err));
+                    MAIN.post(() -> {
+                        if (err == null) {
+                            ui.feedback(t("已保存到下载/iMail/" + finalName, "Saved to Downloads/iMail/" + finalName));
+                            openDownloadsDirectory();
+                        } else {
+                            ui.feedback(t("保存失败：", "Save failed: ") + err);
+                        }
+                    });
                 });
             } else {
                 android.net.Uri uri = AttachmentProvider.uriFor(attId, src.getName());
@@ -259,6 +264,23 @@ final class Reader {
         } catch (Exception e) {
             return e.getMessage();
         }
+    }
+
+    private void openDownloadsDirectory() {
+        try {
+            android.content.Intent intent = new android.content.Intent(android.app.DownloadManager.ACTION_VIEW_DOWNLOADS)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            ui.startActivity(intent);
+            return;
+        } catch (Exception ignored) { }
+        try {
+            android.net.Uri uri = android.provider.DocumentsContract.buildRootUri(
+                "com.android.providers.downloads.documents", "downloads");
+            android.content.Intent fallback = new android.content.Intent(android.content.Intent.ACTION_VIEW)
+                .setDataAndType(uri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            ui.startActivity(fallback);
+        } catch (Exception ignored) { }
     }
 
     private TextView selectable(CharSequence text, float size, int color) {
