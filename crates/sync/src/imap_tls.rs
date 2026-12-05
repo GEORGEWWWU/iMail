@@ -42,11 +42,7 @@ pub(crate) async fn connect(
 }
 
 fn is_china_mobile_imaps(host: &str, port: u16) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host);
-    port == 993
-        && ["imap.139.com", "imap.10086.cn"]
-            .iter()
-            .any(|official| host.eq_ignore_ascii_case(official))
+    port == 993 && domain::is_china_mobile_imap_host(host)
 }
 
 fn china_mobile_connector() -> Result<&'static SslConnector, ErrorStack> {

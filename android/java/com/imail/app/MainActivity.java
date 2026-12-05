@@ -1190,6 +1190,7 @@ public final class MainActivity extends Activity {
             case "Outlook": background = dark ? 0x280078d4 : 0x180078d4; foreground = dark ? 0xff60a5fa : 0xff0078d4; break;
             case "NetEase163": background = dark ? 0x26e11d48 : 0x16d93025; foreground = dark ? 0xfffb7185 : 0xffd93025; break;
             case "ICloud": background = Color.BLACK; foreground = Color.WHITE; break;
+            case "ChinaMobile139": background = dark ? 0x2c0085d4 : 0x180085d4; foreground = dark ? 0xff61c7f4 : 0xff0074b4; break;
             default: background = field; foreground = muted; break;
         }
         view.setImageResource(providerAsset(provider));
@@ -1201,8 +1202,9 @@ public final class MainActivity extends Activity {
         view.setPadding(inset, inset, inset, inset);
         view.setContentDescription(provider.equals("QqMail") ? t("QQ 邮箱", "QQ Mail") :
             (provider.equals("NetEase163") ? t("网易邮箱", "NetEase Mail") :
-            (provider.equals("ICloud") ? "iCloud Mail" : (provider.isEmpty() || provider.equals("CustomImap")
-                ? t("通用 IMAP", "Custom IMAP") : provider))));
+            (provider.equals("ICloud") ? "iCloud Mail" :
+            (provider.equals("ChinaMobile139") ? t("中国移动 139 邮箱", "China Mobile 139 Mail") :
+            (provider.isEmpty() || provider.equals("CustomImap") ? t("通用 IMAP", "Custom IMAP") : provider)))));
     }
 
     ImageView providerIcon(String provider, int size) {
@@ -1218,6 +1220,7 @@ public final class MainActivity extends Activity {
             case "QqMail": return R.drawable.provider_qq;
             case "NetEase163": return R.drawable.provider_netease;
             case "ICloud": return R.drawable.provider_icloud;
+            case "ChinaMobile139": return R.drawable.provider_china_mobile;
             default: return R.drawable.provider_imap;
         }
     }

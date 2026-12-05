@@ -17,6 +17,8 @@ pub fn provider_avatar(provider: ProviderKind, is_dark: bool, p: Palette) -> imp
         (ProviderKind::NetEase163, false) => ("providers/netease.svg", rgba(0xD9302516), rgb(0xD93025)),
         (ProviderKind::NetEase163, true) => ("providers/netease.svg", rgba(0xE11D4826), rgb(0xFB7185)),
         (ProviderKind::ICloud, _) => ("providers/icloud.svg", rgb(0x000000), rgb(0xFFFFFF)),
+        (ProviderKind::ChinaMobile139, false) => ("providers/china_mobile.svg", rgba(0x0085D418), rgb(0x0074B4)),
+        (ProviderKind::ChinaMobile139, true) => ("providers/china_mobile.svg", rgba(0x0085D42C), rgb(0x61C7F4)),
         (ProviderKind::CustomImap, _) => ("providers/imap.svg", p.bg_field, p.text_secondary),
     };
     div()

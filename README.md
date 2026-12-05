@@ -8,7 +8,7 @@
 
 零 WebView · 零 Electron · 单文件 `iMail-Windows-amd64.exe` · 约 64 MB 内存常驻
 
-[![Version](https://img.shields.io/badge/Release-v1.0.3-168A5B?style=flat-square)](https://github.com/GEORGEWWWU/iMail/releases/tag/v1.0.3)
+[![Version](https://img.shields.io/badge/Release-v1.0.4-168A5B?style=flat-square)](https://github.com/GEORGEWWWU/iMail/releases/tag/v1.0.4)
 [![Platform](https://img.shields.io/badge/Windows-amd64-18181B?style=flat-square)](https://github.com/GEORGEWWWU/iMail/releases)
 [![Rust](https://img.shields.io/badge/Rust-Native%20GPUI-168A5B?style=flat-square)](https://github.com/GEORGEWWWU/iMail)
 [![License](https://img.shields.io/badge/License-MIT-52525B?style=flat-square)](LICENSE)
@@ -57,7 +57,7 @@
 
 ## 快速上手
 
-1. 下载 [Windows x64 便携版](https://github.com/GEORGEWWWU/iMail/releases/latest/download/iMail-Windows-amd64.exe) 或 [Android APK](https://github.com/GEORGEWWWU/iMail/releases/latest/download/iMail-Android-universal.apk)。[版本说明与 SHA-256 校验文件](https://github.com/GEORGEWWWU/iMail/releases/tag/v1.0.3)
+1. 下载 [Windows x64 便携版](https://github.com/GEORGEWWWU/iMail/releases/latest/download/iMail-Windows-amd64.exe) 或 [Android APK](https://github.com/GEORGEWWWU/iMail/releases/latest/download/iMail-Android-universal.apk)。[版本说明与 SHA-256 校验文件](https://github.com/GEORGEWWWU/iMail/releases/tag/v1.0.4)
 2. 点击 **连接邮箱账号**，选择你的邮箱服务商：
    - **QQ / Foxmail**：点击内置入口去 QQ 邮箱网页版开启 IMAP，填入 16 位授权码即可。
    - **Gmail**：使用 Google 应用专用密码，或填写自建 Google Cloud 桌面客户端凭据后进行 OAuth 2.0 授权。

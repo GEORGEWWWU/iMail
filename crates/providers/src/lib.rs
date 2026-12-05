@@ -162,7 +162,7 @@ pub fn template_for(kind: ProviderKind) -> ProviderTemplate {
             help_en: "Requires Apple 2FA. Generate an xxxx-xxxx-xxxx-xxxx App-Specific Password in Apple Account settings.",
             action_links: ICLOUD_LINKS,
         },
-        ProviderKind::CustomImap => ProviderTemplate {
+        ProviderKind::CustomImap | ProviderKind::ChinaMobile139 => ProviderTemplate {
             kind,
             imap_host: "",
             imap_port: 993,

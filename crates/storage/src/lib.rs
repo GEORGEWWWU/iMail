@@ -274,14 +274,17 @@ impl MailDatabase {
         )?;
         let rows = stmt.query_map([], |row| {
             let server_str: String = row.get(5)?;
+            let server: ServerConfig = serde_json::from_str(&server_str).unwrap_or_default();
+            let email: String = row.get(2)?;
             let last_sync_ts: Option<i64> = row.get(10)?;
             Ok(Account {
                 id: row.get(0)?,
-                provider: ProviderKind::from_str_lossy(&row.get::<_, String>(1)?),
-                email: row.get(2)?,
+                provider: ProviderKind::from_str_lossy(&row.get::<_, String>(1)?)
+                    .for_imap_account(&email, &server.imap_host),
+                email,
                 display_name: row.get(3)?,
                 auth_kind: AuthKind::from_str_lossy(&row.get::<_, String>(4)?),
-                server: serde_json::from_str(&server_str).unwrap_or_default(),
+                server,
                 sync_state: SyncState::from_str_lossy(&row.get::<_, String>(6)?),
                 enabled: row.get::<_, i32>(7)? != 0,
                 notifications_enabled: row.get::<_, i32>(8)? != 0,
@@ -508,7 +511,8 @@ impl MailDatabase {
             "SELECT m.id, m.account_id, a.provider, a.email, m.mailbox_id, m.uid_validity, m.uid,
                     m.message_id_header, m.from_name, m.from_addr, m.to_addr, m.subject, m.snippet,
                     m.date_ts, m.is_read, m.is_starred, m.is_archived, m.has_attachments,
-                    (m.body_text IS NOT NULL) AS body_cached
+                    (m.body_text IS NOT NULL) AS body_cached,
+                    CASE WHEN json_valid(a.server_json) THEN CAST(json_extract(a.server_json, '$.imap_host') AS TEXT) END
              FROM messages m
              JOIN accounts a ON a.id = m.account_id
              {join_fts}
@@ -522,11 +526,14 @@ impl MailDatabase {
 
         let mut stmt = conn.prepare(&select_sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |row| {
+            let email: String = row.get(3)?;
+            let host: Option<String> = row.get(19)?;
             Ok(MessageSummary {
                 id: row.get(0)?,
                 account_id: row.get(1)?,
-                account_provider: ProviderKind::from_str_lossy(&row.get::<_, String>(2)?),
-                account_email: row.get(3)?,
+                account_provider: ProviderKind::from_str_lossy(&row.get::<_, String>(2)?)
+                    .for_imap_account(&email, host.as_deref().unwrap_or_default()),
+                account_email: email,
                 mailbox_id: row.get(4)?,
                 uid_validity: row.get(5)?,
                 uid: row.get(6)?,
@@ -559,7 +566,8 @@ impl MailDatabase {
                 "SELECT m.id, m.account_id, a.provider, a.email, m.mailbox_id, m.uid_validity, m.uid,
                         m.message_id_header, m.from_name, m.from_addr, m.to_addr, m.subject, m.snippet,
                         m.date_ts, m.is_read, m.is_starred, m.is_archived, m.has_attachments,
-                        COALESCE(m.body_text, ''), m.body_html
+                        COALESCE(m.body_text, ''), m.body_html,
+                        CASE WHEN json_valid(a.server_json) THEN CAST(json_extract(a.server_json, '$.imap_host') AS TEXT) END
                  FROM messages m
                  JOIN accounts a ON a.id = m.account_id
                  WHERE m.id = ?1",
@@ -567,12 +575,15 @@ impl MailDatabase {
                 |row| {
                     let body_text: String = row.get(18)?;
                     let body_html: Option<String> = row.get(19)?;
+                    let email: String = row.get(3)?;
+                    let host: Option<String> = row.get(20)?;
                     Ok((
                         MessageSummary {
                             id: row.get(0)?,
                             account_id: row.get(1)?,
-                            account_provider: ProviderKind::from_str_lossy(&row.get::<_, String>(2)?),
-                            account_email: row.get(3)?,
+                            account_provider: ProviderKind::from_str_lossy(&row.get::<_, String>(2)?)
+                                .for_imap_account(&email, host.as_deref().unwrap_or_default()),
+                            account_email: email,
                             mailbox_id: row.get(4)?,
                             uid_validity: row.get(5)?,
                             uid: row.get(6)?,
@@ -856,6 +867,12 @@ mod tests {
             .unwrap();
         assert_eq!(total, 1);
         assert_eq!(all.len(), 1);
+        assert_eq!(all[0].account_provider, ProviderKind::CustomImap);
+
+        // Existing accounts saved as CustomImap gain the 139 badge through their server settings.
+        reauthorized.server.imap_host = "IMAP.10086.CN.".into();
+        db.upsert_account(&reauthorized).unwrap();
+        assert_eq!(db.list_accounts().unwrap()[0].provider, ProviderKind::ChinaMobile139);
 
         let (found, found_total) = db
             .query_messages(&MailQuery {
@@ -866,6 +883,7 @@ mod tests {
             .unwrap();
         assert_eq!(found_total, 1);
         assert_eq!(found[0].id, "t-msg-1");
+        assert_eq!(found[0].account_provider, ProviderKind::ChinaMobile139);
 
         // Mark read locally, then re-upsert with server is_read=false -> must stay read!
         db.set_read("t-msg-1", true).unwrap();
@@ -873,6 +891,7 @@ mod tests {
         assert!(!inserted_again);
         let loaded = db.get_message_detail("t-msg-1").unwrap().unwrap();
         assert!(loaded.summary.is_read, "local read state must not be reset on resync");
+        assert_eq!(loaded.summary.account_provider, ProviderKind::ChinaMobile139);
         assert_eq!(loaded.attachments.len(), 1);
 
         // Mark unread locally, then re-upsert with server is_read=true -> must stay unread!

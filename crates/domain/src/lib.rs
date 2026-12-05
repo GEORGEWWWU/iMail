@@ -8,6 +8,7 @@ pub enum ProviderKind {
     QqMail,
     NetEase163,
     ICloud,
+    ChinaMobile139,
     CustomImap,
 }
 
@@ -21,6 +22,8 @@ impl ProviderKind {
             (Self::NetEase163, true) => "网易 163 / 126",
             (Self::NetEase163, false) => "163 / 126 Mail",
             (Self::ICloud, _) => "iCloud Mail",
+            (Self::ChinaMobile139, true) => "中国移动 139 邮箱",
+            (Self::ChinaMobile139, false) => "China Mobile 139 Mail",
             (Self::CustomImap, true) => "通用 IMAP / 企业邮箱",
             (Self::CustomImap, false) => "Custom IMAP / Enterprise",
         }
@@ -33,6 +36,7 @@ impl ProviderKind {
             Self::QqMail => 0x159B78,
             Self::NetEase163 => 0xD9534F,
             Self::ICloud => 0x000000,
+            Self::ChinaMobile139 => 0x0085D0,
             Self::CustomImap => 0x5A7184,
         }
     }
@@ -44,6 +48,7 @@ impl ProviderKind {
             Self::QqMail => "QQ",
             Self::NetEase163 => "163",
             Self::ICloud => "iC",
+            Self::ChinaMobile139 => "139",
             Self::CustomImap => "IM",
         }
     }
@@ -55,6 +60,7 @@ impl ProviderKind {
             Self::QqMail => "qq",
             Self::NetEase163 => "163",
             Self::ICloud => "icloud",
+            Self::ChinaMobile139 => "139",
             Self::CustomImap => "custom_imap",
         }
     }
@@ -66,9 +72,30 @@ impl ProviderKind {
             "qq" => Self::QqMail,
             "163" => Self::NetEase163,
             "icloud" => Self::ICloud,
+            "139" => Self::ChinaMobile139,
             _ => Self::CustomImap,
         }
     }
+
+    pub fn for_imap_account(self, email: &str, host: &str) -> Self {
+        if self == Self::CustomImap
+            && (is_china_mobile_imap_host(host)
+                || email.split_once('@').is_some_and(|(name, domain)| {
+                    !name.is_empty() && domain.eq_ignore_ascii_case("139.com")
+                }))
+        {
+            Self::ChinaMobile139
+        } else {
+            self
+        }
+    }
+}
+
+pub fn is_china_mobile_imap_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    ["imap.139.com", "imap.10086.cn"]
+        .iter()
+        .any(|official| host.eq_ignore_ascii_case(official))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

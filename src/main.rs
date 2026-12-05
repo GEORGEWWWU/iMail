@@ -27,6 +27,7 @@ const PROVIDER_QQ_SVG: &[u8] = include_bytes!("../assets/providers/qq.svg");
 const PROVIDER_OUTLOOK_SVG: &[u8] = include_bytes!("../assets/providers/outlook.svg");
 const PROVIDER_NETEASE_SVG: &[u8] = include_bytes!("../assets/providers/netease.svg");
 const PROVIDER_ICLOUD_SVG: &[u8] = include_bytes!("../assets/providers/icloud.svg");
+const PROVIDER_CHINA_MOBILE_SVG: &[u8] = include_bytes!("../assets/providers/china_mobile.svg");
 const PROVIDER_IMAP_SVG: &[u8] = include_bytes!("../assets/providers/imap.svg");
 
 /// Single-file embedded asset source: serves custom iMail brand icon, provider SVGs, + bundled Lucide icons.
@@ -41,6 +42,7 @@ impl AssetSource for IMailAssets {
             "providers/outlook.svg" => Some(PROVIDER_OUTLOOK_SVG),
             "providers/netease.svg" => Some(PROVIDER_NETEASE_SVG),
             "providers/icloud.svg" => Some(PROVIDER_ICLOUD_SVG),
+            "providers/china_mobile.svg" => Some(PROVIDER_CHINA_MOBILE_SVG),
             "providers/imap.svg" => Some(PROVIDER_IMAP_SVG),
             _ => None,
         };

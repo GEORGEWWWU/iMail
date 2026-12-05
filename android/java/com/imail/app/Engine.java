@@ -318,6 +318,7 @@ public final class Engine extends Application {
             case "Outlook": return 0xff0078d4;
             case "NetEase163": return 0xffd93025;
             case "ICloud": return 0xff111111;
+            case "ChinaMobile139": return 0xff0085d0;
             default: return 0xff168a5b;
         }
     }
@@ -329,6 +330,7 @@ public final class Engine extends Application {
             case "QqMail": return R.drawable.provider_qq;
             case "NetEase163": return R.drawable.provider_netease;
             case "ICloud": return R.drawable.provider_icloud;
+            case "ChinaMobile139": return R.drawable.provider_china_mobile;
             default: return R.drawable.provider_imap;
         }
     }

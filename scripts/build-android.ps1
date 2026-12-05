@@ -47,9 +47,10 @@ Copy-Item "$source/res/drawable-anydpi-v26/*.xml" "$resources/drawable-anydpi-v2
 foreach ($icon in Get-ChildItem "$root/assets/providers/*.svg") {
     [xml]$svg = Get-Content $icon.FullName -Raw
     $path = $svg.SelectSingleNode('//*[local-name()="path"]').GetAttribute("d")
+    $viewBox = $svg.DocumentElement.GetAttribute("viewBox") -split '\s+'
     $vector = @"
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp"
-    android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+    android:height="24dp" android:viewportWidth="$($viewBox[2])" android:viewportHeight="$($viewBox[3])">
     <path android:fillColor="#FFFFFFFF" android:pathData="$path"/>
 </vector>
 "@

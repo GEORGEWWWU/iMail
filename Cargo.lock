@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "chrono",
  "serde",
@@ -3478,7 +3478,7 @@ checksum = "09e54e57b4c48b40f7aec75635392b12b3421fa26fe8b4332e63138ed278459c"
 
 [[package]]
 name = "imail"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3505,7 +3505,7 @@ dependencies = [
 
 [[package]]
 name = "imail_android"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4210,7 +4210,7 @@ dependencies = [
 
 [[package]]
 name = "mime_reader"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "domain",
@@ -5313,7 +5313,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform_windows"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "tracing",
@@ -5469,7 +5469,7 @@ dependencies = [
 
 [[package]]
 name = "providers"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6281,7 +6281,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "security"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6700,7 +6700,7 @@ dependencies = [
 
 [[package]]
 name = "storage"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "chrono",
@@ -6838,7 +6838,7 @@ dependencies = [
 
 [[package]]
 name = "sync"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-imap",
