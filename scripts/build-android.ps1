@@ -21,6 +21,7 @@ if (!$env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = "I:/RustCache/cargo-target
 $env:TEMP = "I:/RustCache/temp"
 $env:TMP = $env:TEMP
 $env:PATH = "$env:CARGO_HOME/bin;$Jdk/bin;$env:PATH"
+$previousOpenSslPerl = $env:OPENSSL_SRC_PERL
 $toolchain = Join-Path $Ndk "toolchains/llvm/prebuilt/windows-x86_64/bin"
 $tools = Join-Path $Sdk "build-tools/36.0.0"
 $jar = Join-Path $Sdk "platforms/android-36/android.jar"
@@ -62,14 +63,16 @@ if (!$Arm64Only) {
 }
 Push-Location $root
 try {
+    $env:OPENSSL_SRC_PERL = if ($env:IMAIL_ANDROID_OPENSSL_PERL) { $env:IMAIL_ANDROID_OPENSSL_PERL } else { "perl" }
     foreach ($arch in $architectures) {
         $target = $arch.Target
         $envTarget = $target.Replace("-","_")
         $linker = Join-Path $toolchain "$($arch.Clang)-clang.cmd"
         [Environment]::SetEnvironmentVariable("CARGO_TARGET_$($envTarget.ToUpperInvariant())_LINKER", $linker)
-        [Environment]::SetEnvironmentVariable("CC_$envTarget", (Join-Path $toolchain "clang.exe"))
+        [Environment]::SetEnvironmentVariable("CC_$envTarget", (Join-Path $toolchain "clang.exe").Replace('\', '/'))
         [Environment]::SetEnvironmentVariable("CFLAGS_$envTarget", "--target=$($arch.Clang)")
-        [Environment]::SetEnvironmentVariable("AR_$envTarget", (Join-Path $toolchain "llvm-ar.exe"))
+        [Environment]::SetEnvironmentVariable("AR_$envTarget", (Join-Path $toolchain "llvm-ar.exe").Replace('\', '/'))
+        [Environment]::SetEnvironmentVariable("RANLIB_$envTarget", (Join-Path $toolchain "llvm-ranlib.exe").Replace('\', '/'))
         $env:RUSTFLAGS = "-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-z,common-page-size=16384"
         if (!$SkipNative) { cargo build --locked --release -p imail_android --target $target }
         New-Item -ItemType Directory -Force "$zipRoot/lib/$($arch.Abi)" | Out-Null
@@ -118,4 +121,7 @@ try {
     $lines += "$((Get-FileHash $apk -Algorithm SHA256).Hash.ToLowerInvariant())  $(Split-Path $apk -Leaf)"
     $lines | Set-Content -Encoding ascii $sumPath
     Get-Item $apk | Select-Object FullName,Length
-} finally { Pop-Location }
+} finally {
+    $env:OPENSSL_SRC_PERL = $previousOpenSslPerl
+    Pop-Location
+}

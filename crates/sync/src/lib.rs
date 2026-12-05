@@ -1,4 +1,5 @@
 pub mod image_fetch;
+mod imap_tls;
 pub mod microsoft_graph;
 pub mod oauth;
 pub mod proxy;
@@ -7,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use domain::*;
 use futures_util::StreamExt;
 use imap_proto::{MailboxDatum, Response, Status};
-use rustls::pki_types::ServerName;
+use imap_tls::ImapTransport;
 use security::{CredentialStore, StoredSecret};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,12 +16,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use storage::MailDatabase;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpStream;
 use tokio::sync::{broadcast, watch};
 use tokio_rustls::TlsConnector;
 use tracing::{debug, info, warn};
 
-type ImapTlsSession = async_imap::Session<tokio_rustls::client::TlsStream<TcpStream>>;
+type ImapTlsSession = async_imap::Session<Box<dyn ImapTransport>>;
 
 #[derive(Debug, thiserror::Error)]
 #[error("Mail server rejected the credentials")]
@@ -161,14 +161,12 @@ async fn connect_imap_tls_once(
         .await
         .context("IMAP TCP connection failed")?;
 
-    let connector = build_tls_connector()?;
-    let server_name = ServerName::try_from(server.imap_host.clone())
-        .map_err(|_| anyhow::anyhow!("Invalid IMAP hostname: {}", server.imap_host))?;
-
-    let tls_stream =
-        tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
-            .await
-            .context("IMAP TLS handshake timed out")??;
+    let tls_stream = tokio::time::timeout(
+        Duration::from_secs(15),
+        imap_tls::connect(&server.imap_host, server.imap_port, tcp),
+    )
+    .await
+    .context("IMAP TLS handshake timed out")??;
 
     authenticate_imap(tls_stream, &server.imap_host, email, auth_kind, secret).await
 }

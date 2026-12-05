@@ -63,6 +63,7 @@
    - **Gmail**：使用 Google 应用专用密码，或填写自建 Google Cloud 桌面客户端凭据后进行 OAuth 2.0 授权。
    - **Outlook**：点击「使用 Microsoft 账户登录」，在系统浏览器完成授权即可同步收件箱。
    - **163 / 126 / yeah.net**：在网易邮箱开启 IMAP 并生成客户端授权码，将地址和授权码填入 iMail。同一地址可重新连接以更新授权码。
+   - **中国移动 139 邮箱**：选择「通用 IMAP / 企业邮箱」，填写完整的 `手机号@139.com`、`imap.139.com` 和端口 `993`。在 139 邮箱网页端开启 IMAP 后，使用[客户端授权码](https://help.mail.10086.cn/statichtml/22/Content/1234606.html)连接。
    - **iCloud / 企业邮箱**：iCloud 使用 Apple App 专用密码。企业邮箱按服务商提供的 IMAP 服务器和凭据配置。
 3. 常用小细节：
    - 阅读区支持自由拖拽框选正文/主题/发件人、`Ctrl+C` 复制、顶栏一键复制与右键菜单。
@@ -92,6 +93,8 @@ rustup target add aarch64-linux-android armv7-linux-androideabi
 ## 从源码构建
 
 需要 Windows 10/11 x64、Rust stable、MSVC Build Tools 和上述 Android 工具链。每次交付使用统一脚本，同时生成 Windows EXE、Android APK 和校验文件。
+
+139 邮箱兼容连接使用随程序静态链接的 OpenSSL。编译 Windows 版需要原生 Windows Perl（如 Strawberry Perl），编译 Android 版需要兼容 POSIX 的 Perl、GNU Make 和 shell（如 MSYS2）。统一构建时可将 MSYS2 的工具目录加入 PATH，并通过 `OPENSSL_SRC_PERL` 指定 Windows Perl；Android 脚本使用 PATH 中的 Perl，也可通过 `IMAIL_ANDROID_OPENSSL_PERL` 指定。
 
 ```powershell
 pwsh -File scripts/build-dist.ps1
